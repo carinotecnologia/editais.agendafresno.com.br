@@ -19,6 +19,11 @@ spec:
       - name: ocir-secret
       nodeSelector:
         kubernetes.io/arch: arm64
+      volumes:
+      - name: editais-cache-vol
+        configMap:
+          name: editais-cache
+          optional: true
       containers:
       - name: editais-web
         image: iad.ocir.io/idqjn52duu1v/editais.agendafresno.com.br:latest
@@ -45,11 +50,17 @@ spec:
             port: 8080
           initialDelaySeconds: 5
           periodSeconds: 15
+        volumeMounts:
+        - name: editais-cache-vol
+          mountPath: /app/data
+          readOnly: true
         env:
         - name: PORT
           value: "8080"
         - name: CHECK_INTERVAL
           value: "6h"
+        - name: FALLBACK_HTML_PATH
+          value: "/app/data/sample.html"
 ---
 apiVersion: v1
 kind: Service

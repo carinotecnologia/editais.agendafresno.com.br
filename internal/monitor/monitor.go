@@ -28,24 +28,24 @@ type ProcessEntry struct {
 }
 
 type MonitorStatus struct {
-	LastCheckTime    time.Time      `json:"last_check_time"`
-	LastStatus       string         `json:"last_status"`
-	LastError        string         `json:"last_error"`
-	TotalItems       int            `json:"total_items"`
-	UnreadCount      int            `json:"unread_count"`
-	LatestEntry      *ProcessEntry  `json:"latest_entry"`
-	LatestUnread     *ProcessEntry  `json:"latest_unread"`
-	LatestNoticeDate string         `json:"latest_notice_date"`
-	LastReadDate     string         `json:"last_read_date"`
-	LastReadID       string         `json:"last_read_id"`
-	NotificationEmail string        `json:"notification_email"`
-	EmailsSentToday  int            `json:"emails_sent_today"`
-	DailyEmailLimit  int            `json:"daily_email_limit"`
-	Items            []ProcessEntry `json:"items"`
-	CheckIntervalHrs int            `json:"check_interval_hrs"`
-	TargetURL        string         `json:"target_url"`
-	IsAuthenticated  bool           `json:"is_authenticated"`
-	mu               sync.RWMutex
+	LastCheckTime     time.Time      `json:"last_check_time"`
+	LastStatus        string         `json:"last_status"`
+	LastError         string         `json:"last_error"`
+	TotalItems        int            `json:"total_items"`
+	UnreadCount       int            `json:"unread_count"`
+	LatestEntry       *ProcessEntry  `json:"latest_entry"`
+	LatestUnread      *ProcessEntry  `json:"latest_unread"`
+	LatestNoticeDate  string         `json:"latest_notice_date"`
+	LastReadDate      string         `json:"last_read_date"`
+	LastReadID        string         `json:"last_read_id"`
+	NotificationEmail string         `json:"notification_email"`
+	EmailsSentToday   int            `json:"emails_sent_today"`
+	DailyEmailLimit   int            `json:"daily_email_limit"`
+	Items             []ProcessEntry `json:"items"`
+	CheckIntervalHrs  int            `json:"check_interval_hrs"`
+	TargetURL         string         `json:"target_url"`
+	IsAuthenticated   bool           `json:"is_authenticated"`
+	mu                sync.RWMutex
 }
 
 type Monitor struct {
@@ -92,7 +92,6 @@ func NewMonitor(targetURL string, interval time.Duration, store *db.Store, notif
 }
 
 func (m *Monitor) Start() {
-	// Sync notification email from db if present
 	if m.store != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		if em, err := m.store.GetNotificationEmail(ctx); err == nil && em != "" {
@@ -211,7 +210,7 @@ func (m *Monitor) GetStatus() MonitorStatus {
 	}
 }
 
-// SendTestEmail dispara o aviso dos itens não lidos (ou do mais recente se tudo lido) e atualiza o contador diário
+// SendTestEmail agrupa todos os comunicados não lidos (ou o mais recente) em UM ÚNICO EMAIL
 func (m *Monitor) SendTestEmail(recipient string) (int, error) {
 	if m.notifier == nil {
 		return 0, fmt.Errorf("serviço de email não disponível")
@@ -230,43 +229,52 @@ func (m *Monitor) SendTestEmail(recipient string) (int, error) {
 		return 0, fmt.Errorf("nenhum endereço de email configurado")
 	}
 
-	// Determine items to send: all unread items, or the latest item if 0 unread
-	var itemsToSend []ProcessEntry
+	var batch []notifier.NoticeItem
 	for _, it := range m.status.Items {
 		if it.IsUnread {
-			itemsToSend = append(itemsToSend, it)
+			batch = append(batch, notifier.NoticeItem{
+				Date:  it.Date,
+				Title: it.Title,
+				Link:  it.Link,
+			})
 		}
 	}
-	if len(itemsToSend) == 0 && len(m.status.Items) > 0 {
-		itemsToSend = append(itemsToSend, m.status.Items[0])
+
+	// Se não houver não lidos, agrupa a mais recente para teste
+	if len(batch) == 0 && len(m.status.Items) > 0 {
+		top := m.status.Items[0]
+		batch = append(batch, notifier.NoticeItem{
+			Date:  top.Date,
+			Title: top.Title,
+			Link:  top.Link,
+		})
 	}
-	if len(itemsToSend) == 0 {
+
+	if len(batch) == 0 {
 		return 0, fmt.Errorf("nenhum comunicado disponível para envio")
 	}
 
-	sentCount := 0
-	for _, it := range itemsToSend {
-		canSend, countToday, err := m.store.CanSendEmail(ctx)
-		if err != nil {
-			return sentCount, fmt.Errorf("erro verificando cota: %w", err)
-		}
-		if !canSend {
-			return sentCount, fmt.Errorf("limite diário de 100 emails atingido (%d/100)", countToday)
-		}
-
-		err = m.notifier.SendNoticeAlertTo(recipient, it.Date, it.Title, it.Link, countToday+1, 100, true)
-		if err != nil {
-			return sentCount, fmt.Errorf("falha ao enviar email: %w", err)
-		}
-
-		newCount, err := m.store.IncrementEmailCount(ctx)
-		if err == nil {
-			m.status.EmailsSentToday = newCount
-		}
-		sentCount++
+	canSend, countToday, err := m.store.CanSendEmail(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("erro verificando cota: %w", err)
+	}
+	if !canSend {
+		return 0, fmt.Errorf("limite diário de 100 emails atingido (%d/100)", countToday)
 	}
 
-	return sentCount, nil
+	// Envia um único e-mail com todos os itens agrupados
+	err = m.notifier.SendBatchNoticeAlertTo(recipient, batch, countToday+1, 100, true)
+	if err != nil {
+		return 0, fmt.Errorf("falha ao enviar email: %w", err)
+	}
+
+	// Incrementa uma única vez no contador diário
+	newCount, err := m.store.IncrementEmailCount(ctx)
+	if err == nil {
+		m.status.EmailsSentToday = newCount
+	}
+
+	return len(batch), nil
 }
 
 func (m *Monitor) MarkAllAsRead(username string) error {
@@ -538,10 +546,10 @@ func (m *Monitor) handleNotifications(entries []ProcessEntry) {
 		return
 	}
 
+	// Coleta todas as novas atualizações para agrupá-las em um único e-mail
+	var newNotices []ProcessEntry
 	for _, e := range entries {
-		key := e.ID
-
-		isNew, err := m.store.IsNoticeNew(ctx, key)
+		isNew, err := m.store.IsNoticeNew(ctx, e.ID)
 		if err != nil {
 			log.Printf("[MONITOR] Erro checando aviso no banco: %v", err)
 			continue
@@ -549,9 +557,8 @@ func (m *Monitor) handleNotifications(entries []ProcessEntry) {
 
 		if isNew {
 			log.Printf("[MONITOR] 🚨 NOVO AVISO IDENTIFICADO! [%s] %s", e.Date, e.Title)
-
 			noticeDoc := db.MonitoredNotice{
-				ID:          key,
+				ID:          e.ID,
 				Date:        e.Date,
 				Title:       e.Title,
 				Link:        e.Link,
@@ -561,26 +568,41 @@ func (m *Monitor) handleNotifications(entries []ProcessEntry) {
 			if err := m.store.SaveNotice(ctx, noticeDoc); err != nil {
 				log.Printf("[MONITOR] Erro salvando novo aviso: %v", err)
 			}
+			newNotices = append(newNotices, e)
+		}
+	}
 
-			canSend, countToday, err := m.store.CanSendEmail(ctx)
-			if err != nil {
-				log.Printf("[MONITOR] Erro checando limite diário de email: %v", err)
-				continue
+	// Se houver uma ou mais atualizações, envia em um ÚNICO email
+	if len(newNotices) > 0 {
+		canSend, countToday, err := m.store.CanSendEmail(ctx)
+		if err != nil {
+			log.Printf("[MONITOR] Erro checando limite diário de email: %v", err)
+			return
+		}
+
+		if !canSend {
+			log.Printf("[MONITOR] ⚠️ Limite diário de emails atingido (%d/100)! Notificação agrupada retida.", countToday)
+			return
+		}
+
+		var batch []notifier.NoticeItem
+		for _, n := range newNotices {
+			batch = append(batch, notifier.NoticeItem{
+				Date:  n.Date,
+				Title: n.Title,
+				Link:  n.Link,
+			})
+		}
+
+		sendErr := m.notifier.SendBatchNoticeAlertTo(m.status.NotificationEmail, batch, countToday+1, 100, false)
+		if sendErr != nil {
+			log.Printf("[MONITOR] Falha ao enviar email agrupado pelo OCI Email Delivery: %v", sendErr)
+		} else {
+			if newCount, err := m.store.IncrementEmailCount(ctx); err == nil {
+				m.status.EmailsSentToday = newCount
 			}
-
-			if !canSend {
-				log.Printf("[MONITOR] ⚠️ Limite diário de emails atingido (%d/100)! Notificação retida.", countToday)
-				continue
-			}
-
-			sendErr := m.notifier.SendNoticeAlert(e.Date, e.Title, e.Link, countToday+1, 100)
-			if sendErr != nil {
-				log.Printf("[MONITOR] Falha ao enviar email pelo OCI Email Delivery: %v", sendErr)
-			} else {
-				if newCount, err := m.store.IncrementEmailCount(ctx); err == nil {
-					m.status.EmailsSentToday = newCount
-				}
-				_ = m.store.MarkNotified(ctx, key)
+			for _, n := range newNotices {
+				_ = m.store.MarkNotified(ctx, n.ID)
 			}
 		}
 	}

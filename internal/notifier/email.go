@@ -9,6 +9,12 @@ import (
 	"sync"
 )
 
+type NoticeItem struct {
+	Date  string
+	Title string
+	Link  string
+}
+
 type EmailConfig struct {
 	SMTPHost string
 	SMTPPort string
@@ -45,11 +51,20 @@ func (n *Notifier) IsConfigured() bool {
 	return n.cfg.SMTPHost != "" && n.cfg.SMTPUser != "" && n.cfg.SMTPPass != "" && n.cfg.From != "" && n.cfg.To != ""
 }
 
+// SendNoticeAlert envia um comunicado único
 func (n *Notifier) SendNoticeAlert(date, title, link string, emailCountToday, limit int) error {
-	return n.SendNoticeAlertTo(n.GetRecipient(), date, title, link, emailCountToday, limit, false)
+	items := []NoticeItem{
+		{Date: date, Title: title, Link: link},
+	}
+	return n.SendBatchNoticeAlertTo(n.GetRecipient(), items, emailCountToday, limit, false)
 }
 
-func (n *Notifier) SendNoticeAlertTo(recipient, date, title, link string, emailCountToday, limit int, isTest bool) error {
+// SendBatchNoticeAlertTo agrupa múltiplos comunicados em uma única mensagem de email
+func (n *Notifier) SendBatchNoticeAlertTo(recipient string, items []NoticeItem, emailCountToday, limit int, isTest bool) error {
+	if len(items) == 0 {
+		return nil
+	}
+
 	n.mu.RLock()
 	cfg := n.cfg
 	n.mu.RUnlock()
@@ -67,26 +82,42 @@ func (n *Notifier) SendNoticeAlertTo(recipient, date, title, link string, emailC
 	if isTest {
 		prefix = "🧪 [TESTE • Edital Exército 5ª RM]"
 	}
-	subject := fmt.Sprintf("%s Nova Atualização (%s)", prefix, date)
-	
-	testNotice := ""
-	if isTest {
-		testNotice = "\n🚨 NOTA: Este é um DISPARO DE TESTE solicitado pelo administrador.\n"
+
+	var subject string
+	if len(items) == 1 {
+		subject = fmt.Sprintf("%s Nova Atualização (%s)", prefix, items[0].Date)
+	} else {
+		subject = fmt.Sprintf("%s %d Novas Atualizações Identificadas (%s)", prefix, len(items), items[0].Date)
 	}
 
-	body := fmt.Sprintf(`Novo comunicado no Processo Seletivo do Exército (5ª RM):
-%s
-📅 Data da Publicação: %s
-📄 Título: %s
-🔗 Link Oficial: %s
+	var bodyBuilder strings.Builder
 
------------------------------------------------------------
-Painel de Acompanhamento: https://editais.agendafresno.com.br
-Contador Diário de Envios: %d/%d (OCI Email Delivery Free Tier)
-Destinatário: %s
------------------------------------------------------------
-Notificação gerada automaticamente pelo Monitor de Editais.
-`, testNotice, date, title, link, emailCountToday, limit, recipient)
+	if isTest {
+		bodyBuilder.WriteString("🚨 NOTA: Este é um DISPARO DE TESTE solicitado pelo administrador.\n\n")
+	}
+
+	if len(items) == 1 {
+		bodyBuilder.WriteString("Foi identificada 1 nova atualização no Processo Seletivo do Exército (5ª RM):\n\n")
+	} else {
+		bodyBuilder.WriteString(fmt.Sprintf("Foram identificadas %d novas atualizações agrupadas no Processo Seletivo do Exército (5ª RM):\n\n", len(items)))
+	}
+
+	for i, it := range items {
+		bodyBuilder.WriteString(fmt.Sprintf("-----------------------------------------------------------\n"))
+		bodyBuilder.WriteString(fmt.Sprintf("Item #%d • Publicado em: %s\n", i+1, it.Date))
+		bodyBuilder.WriteString(fmt.Sprintf("📄 Título: %s\n", it.Title))
+		if it.Link != "" {
+			bodyBuilder.WriteString(fmt.Sprintf("🔗 Link Oficial: %s\n", it.Link))
+		} else {
+			bodyBuilder.WriteString("🔗 Link Oficial: (Não informado no edital)\n")
+		}
+	}
+	bodyBuilder.WriteString("-----------------------------------------------------------\n\n")
+	bodyBuilder.WriteString("Acompanhe o histórico completo em: https://editais.agendafresno.com.br\n")
+	bodyBuilder.WriteString(fmt.Sprintf("Contador Diário de Envios: %d/%d (OCI Email Delivery Free Tier)\n", emailCountToday, limit))
+	bodyBuilder.WriteString(fmt.Sprintf("Destinatário: %s\n", recipient))
+
+	body := bodyBuilder.String()
 
 	// Build MIME message
 	headers := make(map[string]string)
@@ -148,11 +179,9 @@ Notificação gerada automaticamente pelo Monitor de Editais.
 		return fmt.Errorf("falha ao fechar stream de envio: %w", err)
 	}
 
-	err = c.Quit()
-	if err != nil {
-		log.Printf("[NOTIFIER] Aviso ao encerrar conexao SMTP: %v", err)
-	}
+	_ = c.Quit()
 
-	log.Printf("[NOTIFIER] Email enviado com sucesso para %s! (Total hoje: %d/%d, Teste: %v)", recipient, emailCountToday, limit, isTest)
+	log.Printf("[NOTIFIER] Email agrupado (%d itens) enviado com sucesso para %s! (Total hoje: %d/%d, Teste: %v)",
+		len(items), recipient, emailCountToday, limit, isTest)
 	return nil
 }

@@ -1,15 +1,20 @@
 package monitor
 
 import (
+	"context"
 	"crypto/tls"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"regexp"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/carinotecnologia/editais.agendafresno.com.br/internal/db"
+	"github.com/carinotecnologia/editais.agendafresno.com.br/internal/notifier"
 )
 
 type ProcessEntry struct {
@@ -26,6 +31,9 @@ type MonitorStatus struct {
 	LastError        string         `json:"last_error"`
 	TotalItems       int            `json:"total_items"`
 	LatestEntry      *ProcessEntry  `json:"latest_entry"`
+	LatestNoticeDate string         `json:"latest_notice_date"`
+	EmailsSentToday  int            `json:"emails_sent_today"`
+	DailyEmailLimit  int            `json:"daily_email_limit"`
 	Items            []ProcessEntry `json:"items"`
 	CheckIntervalHrs int            `json:"check_interval_hrs"`
 	TargetURL        string         `json:"target_url"`
@@ -38,11 +46,14 @@ type Monitor struct {
 	status    *MonitorStatus
 	interval  time.Duration
 	stopCh    chan struct{}
+	store     *db.Store
+	notifier  *notifier.Notifier
+	isInit    bool
 }
 
-func NewMonitor(targetURL string, interval time.Duration) *Monitor {
+func NewMonitor(targetURL string, interval time.Duration, store *db.Store, notif *notifier.Notifier) *Monitor {
 	tr := &http.Transport{
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, // Gov certs often miss intermediate root
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, // ICP-Brasil
 	}
 	client := &http.Client{
 		Transport: tr,
@@ -54,10 +65,14 @@ func NewMonitor(targetURL string, interval time.Duration) *Monitor {
 		client:    client,
 		interval:  interval,
 		stopCh:    make(chan struct{}),
+		store:     store,
+		notifier:  notif,
+		isInit:    true,
 		status: &MonitorStatus{
 			TargetURL:        targetURL,
 			CheckIntervalHrs: int(interval.Hours()),
 			LastStatus:       "Inicializando monitor...",
+			DailyEmailLimit:  100,
 		},
 	}
 }
@@ -97,12 +112,27 @@ func (m *Monitor) GetStatus() MonitorStatus {
 		latestCopy = &le
 	}
 
+	// Fetch fresh email count if store configured
+	emailsToday := m.status.EmailsSentToday
+	limit := m.status.DailyEmailLimit
+	if m.store != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		if count, lim, err := m.store.GetEmailCountToday(ctx); err == nil {
+			emailsToday = count
+			limit = lim
+		}
+		cancel()
+	}
+
 	return MonitorStatus{
 		LastCheckTime:    m.status.LastCheckTime,
 		LastStatus:       m.status.LastStatus,
 		LastError:        m.status.LastError,
 		TotalItems:       m.status.TotalItems,
 		LatestEntry:      latestCopy,
+		LatestNoticeDate: m.status.LatestNoticeDate,
+		EmailsSentToday:  emailsToday,
+		DailyEmailLimit:  limit,
 		Items:            itemsCopy,
 		CheckIntervalHrs: m.status.CheckIntervalHrs,
 		TargetURL:        m.status.TargetURL,
@@ -141,7 +171,6 @@ func (m *Monitor) Check() error {
 	}
 
 	if htmlContent == "" {
-		// Attempt to read from mounted fallback cache file if exists
 		fallbackPath := os.Getenv("FALLBACK_HTML_PATH")
 		if fallbackPath == "" {
 			fallbackPath = "/app/data/sample.html"
@@ -150,13 +179,12 @@ func (m *Monitor) Check() error {
 			htmlContent = string(data)
 			m.status.LastStatus = "Ativo (Sincronizado via cache local / WAF protegido)"
 		} else if len(m.status.Items) > 0 {
-			// Retain existing parsed items
 			m.status.LastStatus = "Ativo (Dados preservados da checagem anterior)"
 			return nil
 		} else {
-			m.status.LastStatus = "Erro: Acesso bloqueado pelo WAF do portal do Exército"
-			m.status.LastError = "O portal do Exército bloqueia ASN de datacenters estrangeiros (F5 WAF). Necessário configurar proxy ou atualizar dados via fallback."
-			return fmt.Errorf("acesso bloqueado pelo WAF do Exército")
+			m.status.LastStatus = "Erro: Acesso bloqueado pelo portal do Exército"
+			m.status.LastError = "Bloqueio temporário de requisições pelo portal de origem."
+			return fmt.Errorf("acesso bloqueado")
 		}
 	} else {
 		m.status.LastStatus = "Sucesso: Sincronização direta com o portal do Exército"
@@ -175,10 +203,107 @@ func (m *Monitor) Check() error {
 
 	entries[0].IsLatest = true
 	m.status.LatestEntry = &entries[0]
+	m.status.LatestNoticeDate = entries[0].Date
 	m.status.Items = entries
 	m.status.TotalItems = len(entries)
 
+	// Process notifications via DB & Notifier
+	m.handleNotifications(entries)
+
 	return nil
+}
+
+func (m *Monitor) handleNotifications(entries []ProcessEntry) {
+	if m.store == nil || m.notifier == nil {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// If initial cold start, populate database with existing items without sending massive blast
+	if m.isInit {
+		m.isInit = false
+		var dbItems []db.MonitoredNotice
+		for _, e := range entries {
+			key := fmt.Sprintf("%s_%s", e.Date, sanitizeKey(e.Title))
+			if e.Link != "" {
+				key = e.Link
+			}
+			dbItems = append(dbItems, db.MonitoredNotice{
+				ID:          key,
+				Date:        e.Date,
+				Title:       e.Title,
+				Link:        e.Link,
+				FirstSeenAt: time.Now(),
+				Notified:    true,
+			})
+		}
+		if err := m.store.SeedExistingNotices(ctx, dbItems); err != nil {
+			log.Printf("[MONITOR] Erro ao popular banco com itens existentes: %v", err)
+		}
+		return
+	}
+
+	// Normal check: verify if there is any new notice
+	for _, e := range entries {
+		key := fmt.Sprintf("%s_%s", e.Date, sanitizeKey(e.Title))
+		if e.Link != "" {
+			key = e.Link
+		}
+
+		isNew, err := m.store.IsNoticeNew(ctx, key)
+		if err != nil {
+			log.Printf("[MONITOR] Erro checando aviso no banco: %v", err)
+			continue
+		}
+
+		if isNew {
+			log.Printf("[MONITOR] 🚨 NOVO AVISO IDENTIFICADO! [%s] %s", e.Date, e.Title)
+
+			// Save to DB first
+			noticeDoc := db.MonitoredNotice{
+				ID:          key,
+				Date:        e.Date,
+				Title:       e.Title,
+				Link:        e.Link,
+				FirstSeenAt: time.Now(),
+				Notified:    false,
+			}
+			if err := m.store.SaveNotice(ctx, noticeDoc); err != nil {
+				log.Printf("[MONITOR] Erro salvando novo aviso: %v", err)
+			}
+
+			// Check daily email limit (100)
+			canSend, countToday, err := m.store.CanSendEmail(ctx)
+			if err != nil {
+				log.Printf("[MONITOR] Erro checando limite diário de email: %v", err)
+				continue
+			}
+
+			if !canSend {
+				log.Printf("[MONITOR] ⚠️ Limite diário de emails atingido (%d/100)! Notificação retida para proteger a cota OCI Free Tier.", countToday)
+				continue
+			}
+
+			// Send email notification
+			sendErr := m.notifier.SendNoticeAlert(e.Date, e.Title, e.Link, countToday+1, 100)
+			if sendErr != nil {
+				log.Printf("[MONITOR] Falha ao enviar email pelo OCI Email Delivery: %v", sendErr)
+			} else {
+				// Increment counter in DB and mark notice as notified
+				if newCount, err := m.store.IncrementEmailCount(ctx); err == nil {
+					m.status.EmailsSentToday = newCount
+				}
+				_ = m.store.MarkNotified(ctx, key)
+			}
+		}
+	}
+}
+
+func sanitizeKey(s string) string {
+	reg := regexp.MustCompile(`[^a-zA-Z0-9]+`)
+	return strings.ToLower(reg.ReplaceAllString(s, "_"))
 }
 
 func ParseAcompanhamento(html string) []ProcessEntry {

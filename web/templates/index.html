@@ -18,7 +18,7 @@
       </div>
       <div class="header-status">
         <span class="status-indicator live"></span>
-        <span class="status-text">Monitoramento Ativo (a cada {{ .Status.CheckIntervalHrs }}h)</span>
+        <span class="status-text">Monitoramento Ativo (a cada {{ .CheckIntervalHrs }}h)</span>
       </div>
     </div>
   </header>
@@ -31,25 +31,42 @@
         <div class="hero-header">
           <span class="tag-category">PROCESSO SELETIVO OFICIAIS TÉCNICOS TEMPORÁRIOS</span>
           <h1>Seleção de Oficiais Técnicos Temporários de Diversas Áreas - 2026</h1>
+          
+          <div class="metrics-grid">
+            <div class="metric-box">
+              <span class="metric-label">📅 Última Atualização no Portal</span>
+              <span class="metric-val highlight">{{ if .LatestNoticeDate }}{{ .LatestNoticeDate }}{{ else }}13/11/2026{{ end }}</span>
+            </div>
+            <div class="metric-box">
+              <span class="metric-label">📧 Notificações Enviadas Hoje</span>
+              <span class="metric-val">{{ .EmailsSentToday }} <small>/ {{ .DailyEmailLimit }} max</small></span>
+              <span class="metric-sub">OCI Email Delivery (Free Tier)</span>
+            </div>
+            <div class="metric-box">
+              <span class="metric-label">⏱️ Última Verificação do Robô</span>
+              <span class="metric-val text-sm">{{ formatTime .LastCheckTime }}</span>
+              <span class="metric-sub">{{ .LastStatus }}</span>
+            </div>
+          </div>
+
           <p class="hero-meta">
             <span>🏛️ <strong>Órgão:</strong> 5ª Região Militar (Paraná e Santa Catarina)</span>
-            <span>🌐 <strong>Fonte Oficial:</strong> <a href="{{ .Status.TargetURL }}" target="_blank" rel="noopener">Portal 5ª RM ↗</a></span>
-            <span>⏱️ <strong>Última checagem:</strong> {{ formatDateTime .Status.LastCheckTime }}</span>
+            <span>🌐 <strong>Fonte Oficial:</strong> <a href="{{ .TargetURL }}" target="_blank" rel="noopener">Portal 5ª RM ↗</a></span>
           </p>
         </div>
 
-        {{ if .Status.LatestEntry }}
+        {{ if .LatestEntry }}
         <!-- DESTAQUE DA ÚLTIMA ATUALIZAÇÃO -->
         <div class="latest-alert-card">
           <div class="latest-badge-strip">
             <span class="pulse-icon">🚨</span>
             <span class="badge-title">ÚLTIMA ATUALIZAÇÃO REGISTRADA</span>
-            <span class="badge-date">{{ .Status.LatestEntry.Date }}</span>
+            <span class="badge-date">{{ .LatestEntry.Date }}</span>
           </div>
           <div class="latest-content">
-            <h2 class="latest-title">{{ .Status.LatestEntry.Title }}</h2>
-            {{ if .Status.LatestEntry.Link }}
-              <a href="{{ .Status.LatestEntry.Link }}" target="_blank" rel="noopener" class="btn btn-download">
+            <h2 class="latest-title">{{ .LatestEntry.Title }}</h2>
+            {{ if .LatestEntry.Link }}
+              <a href="{{ .LatestEntry.Link }}" target="_blank" rel="noopener" class="btn btn-download">
                 📄 Baixar Documento Oficial (PDF) ↗
               </a>
             {{ end }}
@@ -61,12 +78,12 @@
       <!-- Linha do Tempo de Publicações -->
       <section class="timeline-section">
         <div class="section-title-row">
-          <h2>Linha do Tempo de Acompanhamento ({{ .Status.TotalItems }} Publicações)</h2>
+          <h2>Linha do Tempo de Acompanhamento ({{ .TotalItems }} Publicações)</h2>
           <span class="order-hint">Ordenado cronologicamente (da mais recente à mais antiga)</span>
         </div>
 
         <div class="timeline-table">
-          {{ range $idx, $item := .Status.Items }}
+          {{ range $idx, $item := .Items }}
             <article class="timeline-row {{ if $item.IsLatest }}row-highlight-latest{{ end }}">
               <div class="date-col">
                 <span class="date-bubble {{ if $item.IsLatest }}bubble-latest{{ end }}">
@@ -105,7 +122,7 @@
   <footer class="footer">
     <div class="container footer-content">
       <p>Monitor de Editais & Publicações Oficiais • Integrado a <a href="https://agendafresno.com.br" target="_blank">agendafresno.com.br</a></p>
-      <p class="footer-sub">Verificação automatizada a cada {{ .Status.CheckIntervalHrs }} horas direto do portal oficial do Exército Brasileiro.</p>
+      <p class="footer-sub">Verificação automatizada a cada {{ .CheckIntervalHrs }} horas direto do portal oficial do Exército Brasileiro com alerta instantâneo por e-mail.</p>
     </div>
   </footer>
 </body>

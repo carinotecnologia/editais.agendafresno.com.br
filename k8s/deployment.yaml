@@ -36,8 +36,8 @@ spec:
             cpu: 20m
             memory: 32Mi
           limits:
-            cpu: 200m
-            memory: 128Mi
+            cpu: 250m
+            memory: 160Mi
         livenessProbe:
           httpGet:
             path: /healthz
@@ -61,6 +61,11 @@ spec:
           value: "6h"
         - name: FALLBACK_HTML_PATH
           value: "/app/data/sample.html"
+        - name: MONGODB_COLLECTION
+          value: "editais_monitor"
+        envFrom:
+        - secretRef:
+            name: editais-secrets
 ---
 apiVersion: v1
 kind: Service

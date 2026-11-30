@@ -1,21 +1,27 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"html/template"
 	"log"
 	"net/http"
 	"os"
-	"os/signal"
-	"syscall"
+	"path/filepath"
 	"time"
 
+	"github.com/carinotecnologia/editais.agendafresno.com.br/internal/db"
 	"github.com/carinotecnologia/editais.agendafresno.com.br/internal/monitor"
+	"github.com/carinotecnologia/editais.agendafresno.com.br/internal/notifier"
 )
 
-type PageData struct {
-	Status monitor.MonitorStatus
+const (
+	defaultTargetURL = "https://5rm.eb.mil.br/index.php/processos-seletivos/processos-seletivos-para-ott-e-stt/processos-seletivos-para-ott-2024/selecao-de-oficiais-tecnicos-temporarios-de-diversas-areas-2026?layout=edit"
+	defaultInterval  = 6 * time.Hour
+)
+
+type Server struct {
+	mon  *monitor.Monitor
+	tmpl *template.Template
 }
 
 func main() {
@@ -26,106 +32,126 @@ func main() {
 
 	targetURL := os.Getenv("TARGET_URL")
 	if targetURL == "" {
-		targetURL = "https://5rm.eb.mil.br/index.php/processos-seletivos/processos-seletivos-para-ott-e-stt/processos-seletivos-para-ott-2024/selecao-de-oficiais-tecnicos-temporarios-de-diversas-areas-2026?layout=edit"
+		targetURL = defaultTargetURL
 	}
 
-	intervalHrs := 6
-	checkInterval := time.Duration(intervalHrs) * time.Hour
+	interval := defaultInterval
+	if customInterval := os.Getenv("CHECK_INTERVAL"); customInterval != "" {
+		if d, err := time.ParseDuration(customInterval); err == nil {
+			interval = d
+		}
+	}
 
-	log.Printf("Starting editais.agendafresno.com.br on port :%s", port)
-	log.Printf("Monitoring: %s every %v", targetURL, checkInterval)
+	// Database initialization
+	mongoURI := os.Getenv("MONGODB_URI")
+	mongoDBName := os.Getenv("MONGODB_DATABASE")
+	if mongoDBName == "" {
+		mongoDBName = "agendafresno"
+	}
+	mongoCol := os.Getenv("MONGODB_COLLECTION")
+	if mongoCol == "" {
+		mongoCol = "editais_monitor"
+	}
 
-	mon := monitor.NewMonitor(targetURL, checkInterval)
+	store, err := db.NewStore(mongoURI, mongoDBName, mongoCol)
+	if err != nil {
+		log.Printf("[MAIN] Aviso: falha ao inicializar MongoDB (%v). Continuando sem persistencia.", err)
+	}
+
+	// Email Notifier initialization
+	notifCfg := notifier.EmailConfig{
+		SMTPHost: os.Getenv("SMTP_HOST"),
+		SMTPPort: os.Getenv("SMTP_PORT"),
+		SMTPUser: os.Getenv("SMTP_USER"),
+		SMTPPass: os.Getenv("SMTP_PASS"),
+		From:     os.Getenv("EMAIL_FROM"),
+		To:       os.Getenv("EMAIL_TO"),
+	}
+	if notifCfg.SMTPPort == "" {
+		notifCfg.SMTPPort = "587"
+	}
+	notif := notifier.NewNotifier(notifCfg)
+	if notif.IsConfigured() {
+		log.Printf("[MAIN] OCI Email Delivery configurado! Sender: %s -> Destino: %s", notifCfg.From, notifCfg.To)
+	} else {
+		log.Printf("[MAIN] OCI Email Delivery nao configurado completamente.")
+	}
+
+	mon := monitor.NewMonitor(targetURL, interval, store, notif)
 	mon.Start()
 	defer mon.Stop()
 
 	funcMap := template.FuncMap{
-		"formatDateTime": func(t time.Time) string {
+		"formatTime": func(t time.Time) string {
 			if t.IsZero() {
-				return "Aguardando primeira checagem"
-			}
-			loc, err := time.LoadLocation("America/Sao_Paulo")
-			if err == nil {
-				t = t.In(loc)
+				return "Ainda não checado"
 			}
 			return t.Format("02/01/2006 às 15:04:05")
 		},
 	}
 
-	tmpl, err := template.New("").Funcs(funcMap).ParseGlob("web/templates/*.html")
+	tmplPath := filepath.Join("web", "templates", "index.html")
+	tmpl, err := template.New("index.html").Funcs(funcMap).ParseFiles(tmplPath)
 	if err != nil {
-		log.Fatalf("Failed to parse templates: %v", err)
+		log.Fatalf("Erro ao carregar templates: %v", err)
+	}
+
+	s := &Server{
+		mon:  mon,
+		tmpl: tmpl,
 	}
 
 	mux := http.NewServeMux()
 
-	// UI Home
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/" {
-			http.NotFound(w, r)
-			return
-		}
-
-		st := mon.GetStatus()
-		data := PageData{Status: st}
-
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		if err := tmpl.ExecuteTemplate(w, "index.html", data); err != nil {
-			log.Printf("Template error: %v", err)
-			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-		}
-	})
-
-	// JSON API
-	mux.HandleFunc("/api/v1/status", func(w http.ResponseWriter, r *http.Request) {
-		st := mon.GetStatus()
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		json.NewEncoder(w).Encode(st)
-	})
-
-	// Force check endpoint
-	mux.HandleFunc("/api/v1/check-now", func(w http.ResponseWriter, r *http.Request) {
-		go mon.Check()
-		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte(`{"message":"Verificação manual disparada com sucesso"}`))
-	})
-
-	// Healthcheck
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`{"status":"ok","app":"editais.agendafresno.com.br"}`))
-	})
-
 	// Static files
-	fs := http.FileServer(http.Dir("web/static"))
+	fs := http.FileServer(http.Dir(filepath.Join("web", "static")))
 	mux.Handle("/static/", http.StripPrefix("/static/", fs))
 
-	server := &http.Server{
-		Addr:         ":" + port,
-		Handler:      mux,
-		ReadTimeout:  15 * time.Second,
-		WriteTimeout: 15 * time.Second,
-		IdleTimeout:  60 * time.Second,
+	// Routes
+	mux.HandleFunc("/", s.handleIndex)
+	mux.HandleFunc("/api/v1/status", s.handleStatusAPI)
+	mux.HandleFunc("/api/v1/check-now", s.handleCheckNow)
+	mux.HandleFunc("/healthz", s.handleHealthz)
+
+	log.Printf("Starting editais.agendafresno.com.br on port :%s", port)
+	log.Printf("Monitoring: %s every %s", targetURL, interval)
+
+	if err := http.ListenAndServe(":"+port, mux); err != nil {
+		log.Fatalf("Server failed: %v", err)
 	}
+}
 
-	go func() {
-		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("Server error: %v", err)
-		}
-	}()
-
-	quit := make(chan os.Signal, 1)
-	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
-	<-quit
-	log.Println("Shutting down server...")
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	if err := server.Shutdown(ctx); err != nil {
-		log.Fatalf("Server forced to shutdown: %v", err)
+func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/" {
+		http.NotFound(w, r)
+		return
 	}
-	log.Println("Server exiting")
+	status := s.mon.GetStatus()
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if err := s.tmpl.Execute(w, status); err != nil {
+		http.Error(w, "Erro ao renderizar template: "+err.Error(), http.StatusInternalServerError)
+	}
+}
+
+func (s *Server) handleStatusAPI(w http.ResponseWriter, r *http.Request) {
+	status := s.mon.GetStatus()
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	json.NewEncoder(w).Encode(status)
+}
+
+func (s *Server) handleCheckNow(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost && r.Method != http.MethodGet {
+		http.Error(w, "Metodo nao permitido", http.StatusMethodNotAllowed)
+		return
+	}
+	go s.mon.Check()
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	json.NewEncoder(w).Encode(map[string]string{
+		"message": "Checagem disparada com sucesso",
+	})
+}
+
+func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusOK)
+	w.Write([]byte("ok"))
 }

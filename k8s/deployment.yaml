@@ -1,0 +1,84 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: editais-web
+  namespace: agendafresno
+  labels:
+    app: editais-web
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: editais-web
+  template:
+    metadata:
+      labels:
+        app: editais-web
+    spec:
+      imagePullSecrets:
+      - name: ocir-secret
+      nodeSelector:
+        kubernetes.io/arch: arm64
+      containers:
+      - name: editais-web
+        image: iad.ocir.io/idqjn52duu1v/editais.agendafresno.com.br:latest
+        imagePullPolicy: Always
+        ports:
+        - containerPort: 8080
+          name: http
+        resources:
+          requests:
+            cpu: 20m
+            memory: 32Mi
+          limits:
+            cpu: 200m
+            memory: 128Mi
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: 8080
+          initialDelaySeconds: 10
+          periodSeconds: 30
+        readinessProbe:
+          httpGet:
+            path: /healthz
+            port: 8080
+          initialDelaySeconds: 5
+          periodSeconds: 15
+        env:
+        - name: PORT
+          value: "8080"
+        - name: CHECK_INTERVAL
+          value: "6h"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: editais-web
+  namespace: agendafresno
+  labels:
+    app: editais-web
+spec:
+  ports:
+  - port: 8080
+    targetPort: 8080
+    name: http
+  selector:
+    app: editais-web
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: editais-web
+  namespace: agendafresno
+spec:
+  entryPoints:
+    - websecure
+  routes:
+    - match: Host(`editais.agendafresno.com.br`)
+      kind: Rule
+      services:
+        - name: editais-web
+          port: 8080
+  tls:
+    certResolver: le

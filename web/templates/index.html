@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Acompanhamento de Editais • 5ª Região Militar (OTT 2026)</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/css/style.css">
+</head>
+<body>
+  <header class="header">
+    <div class="container nav-container">
+      <div class="logo">
+        <span class="logo-badge">EXÉRCITO BRASILEIRO</span>
+        <span class="logo-title">EDITAIS • 5ª RM</span>
+      </div>
+      <div class="header-status">
+        <span class="status-indicator live"></span>
+        <span class="status-text">Monitoramento Ativo (a cada {{ .Status.CheckIntervalHrs }}h)</span>
+      </div>
+    </div>
+  </header>
+
+  <main class="main">
+    <div class="container">
+      
+      <!-- Informações do Processo -->
+      <section class="hero-card">
+        <div class="hero-header">
+          <span class="tag-category">PROCESSO SELETIVO OFICIAIS TÉCNICOS TEMPORÁRIOS</span>
+          <h1>Seleção de Oficiais Técnicos Temporários de Diversas Áreas - 2026</h1>
+          <p class="hero-meta">
+            <span>🏛️ <strong>Órgão:</strong> 5ª Região Militar (Paraná e Santa Catarina)</span>
+            <span>🌐 <strong>Fonte Oficial:</strong> <a href="{{ .Status.TargetURL }}" target="_blank" rel="noopener">Portal 5ª RM ↗</a></span>
+            <span>⏱️ <strong>Última checagem:</strong> {{ formatDateTime .Status.LastCheckTime }}</span>
+          </p>
+        </div>
+
+        {{ if .Status.LatestEntry }}
+        <!-- DESTAQUE DA ÚLTIMA ATUALIZAÇÃO -->
+        <div class="latest-alert-card">
+          <div class="latest-badge-strip">
+            <span class="pulse-icon">🚨</span>
+            <span class="badge-title">ÚLTIMA ATUALIZAÇÃO REGISTRADA</span>
+            <span class="badge-date">{{ .Status.LatestEntry.Date }}</span>
+          </div>
+          <div class="latest-content">
+            <h2 class="latest-title">{{ .Status.LatestEntry.Title }}</h2>
+            {{ if .Status.LatestEntry.Link }}
+              <a href="{{ .Status.LatestEntry.Link }}" target="_blank" rel="noopener" class="btn btn-download">
+                📄 Baixar Documento Oficial (PDF) ↗
+              </a>
+            {{ end }}
+          </div>
+        </div>
+        {{ end }}
+      </section>
+
+      <!-- Linha do Tempo de Publicações -->
+      <section class="timeline-section">
+        <div class="section-title-row">
+          <h2>Linha do Tempo de Acompanhamento ({{ .Status.TotalItems }} Publicações)</h2>
+          <span class="order-hint">Ordenado cronologicamente (da mais recente à mais antiga)</span>
+        </div>
+
+        <div class="timeline-table">
+          {{ range $idx, $item := .Status.Items }}
+            <article class="timeline-row {{ if $item.IsLatest }}row-highlight-latest{{ end }}">
+              <div class="date-col">
+                <span class="date-bubble {{ if $item.IsLatest }}bubble-latest{{ end }}">
+                  {{ $item.Date }}
+                </span>
+                {{ if $item.IsLatest }}
+                  <span class="micro-badge">NOVO</span>
+                {{ end }}
+              </div>
+
+              <div class="content-col">
+                <h3 class="entry-title">{{ $item.Title }}</h3>
+              </div>
+
+              <div class="action-col">
+                {{ if $item.Link }}
+                  <a href="{{ $item.Link }}" target="_blank" rel="noopener" class="btn-doc" title="Abrir Documento">
+                    📥 Ver PDF
+                  </a>
+                {{ else }}
+                  <span class="no-doc">Aviso</span>
+                {{ end }}
+              </div>
+            </article>
+          {{ else }}
+            <div class="empty-state">
+              <p>Nenhuma publicação localizada no momento. Aguardando próxima verificação.</p>
+            </div>
+          {{ end }}
+        </div>
+      </section>
+
+    </div>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-content">
+      <p>Monitor de Editais & Publicações Oficiais • Integrado a <a href="https://agendafresno.com.br" target="_blank">agendafresno.com.br</a></p>
+      <p class="footer-sub">Verificação automatizada a cada {{ .Status.CheckIntervalHrs }} horas direto do portal oficial do Exército Brasileiro.</p>
+    </div>
+  </footer>
+</body>
+</html>

@@ -20,7 +20,7 @@
         <span class="status-indicator live"></span>
         <span class="status-text">Monitorando a cada {{ .CheckIntervalHrs }}h</span>
         {{ if .IsAuthenticated }}
-          <button id="btnLogout" class="btn-auth-nav" onclick="logout()">Sair</button>
+          <button id="btnLogout" class="btn-auth-nav" onclick="logout()">Sair (Admin)</button>
         {{ else }}
           <button id="btnLogin" class="btn-auth-nav" onclick="openLoginModal()">Entrar</button>
         {{ end }}
@@ -37,7 +37,7 @@
           <div class="header-top-row">
             <span class="tag-category">PROCESSO SELETIVO OFICIAIS TÉCNICOS TEMPORÁRIOS</span>
             {{ if .IsAuthenticated }}
-              <span class="auth-pill">Autenticado como Admin</span>
+              <span class="auth-pill">Modo Administrativo Ativo</span>
             {{ end }}
           </div>
           <h1>Seleção de Oficiais Técnicos Temporários de Diversas Áreas - 2026</h1>
@@ -89,9 +89,11 @@
                   📄 Baixar Documento Oficial (PDF) ↗
                 </a>
               {{ end }}
-              <button class="btn btn-mark-read" onclick="markAsRead('{{ .LatestUnread.ID }}')">
-                ✓ Marcar como Lida
-              </button>
+              {{ if .IsAuthenticated }}
+                <button class="btn btn-mark-read" onclick="markAsRead('{{ .LatestUnread.ID }}')">
+                  ✓ Marcar como Lida
+                </button>
+              {{ end }}
             </div>
           </div>
         </div>
@@ -103,11 +105,16 @@
             <span>Todas as publicações já foram marcadas como lidas</span>
           </div>
           <p class="all-read-subtitle">Último aviso lido: <strong>{{ .LatestEntry.Date }}</strong> — {{ .LatestEntry.Title }}</p>
-          <div class="all-read-actions">
+          <div class="card-actions">
             {{ if .LatestEntry.Link }}
               <a href="{{ .LatestEntry.Link }}" target="_blank" rel="noopener" class="btn-subtle">
                 Ver Documento (PDF) ↗
               </a>
+            {{ end }}
+            {{ if .IsAuthenticated }}
+              <button class="btn btn-mark-unread-subtle" onclick="markAsUnread('{{ .LatestEntry.ID }}')">
+                ↩ Desmarcar / Marcar como Não Lido
+              </button>
             {{ end }}
           </div>
         </div>
@@ -121,7 +128,7 @@
             <h2>Linha do Tempo de Acompanhamento ({{ .TotalItems }} Publicações)</h2>
             <span class="order-hint">Ordenado da mais recente à mais antiga</span>
           </div>
-          {{ if gt .UnreadCount 0 }}
+          {{ if and .IsAuthenticated (gt .UnreadCount 0) }}
             <button class="btn-mark-all" onclick="markAllAsRead()">
               ✓ Marcar todas como lidas
             </button>
@@ -155,10 +162,16 @@
                   <span class="no-doc">Aviso</span>
                 {{ end }}
 
-                {{ if $item.IsUnread }}
-                  <button class="btn-action-read" onclick="markAsRead('{{ $item.ID }}')" title="Marcar como lida">
-                    ✓ Lida
-                  </button>
+                {{ if $.IsAuthenticated }}
+                  {{ if $item.IsUnread }}
+                    <button class="btn-action-read" onclick="markAsRead('{{ $item.ID }}')" title="Marcar como lida">
+                      ✓ Lido
+                    </button>
+                  {{ else }}
+                    <button class="btn-action-unread" onclick="markAsUnread('{{ $item.ID }}')" title="Marcar como não lida">
+                      ↩ Não lido
+                    </button>
+                  {{ end }}
                 {{ end }}
               </div>
             </article>
@@ -254,12 +267,6 @@
     }
 
     async function markAsRead(id) {
-      const isAuth = {{ .IsAuthenticated }};
-      if (!isAuth) {
-        openLoginModal();
-        return;
-      }
-
       try {
         const res = await fetch('/api/v1/mark-as-read', {
           method: 'POST',
@@ -278,13 +285,26 @@
       }
     }
 
-    async function markAllAsRead() {
-      const isAuth = {{ .IsAuthenticated }};
-      if (!isAuth) {
-        openLoginModal();
-        return;
+    async function markAsUnread(id) {
+      try {
+        const res = await fetch('/api/v1/mark-as-unread', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: id })
+        });
+        if (res.ok) {
+          window.location.reload();
+        } else if (res.status === 401) {
+          openLoginModal();
+        } else {
+          alert('Erro ao marcar publicação como não lida');
+        }
+      } catch (err) {
+        alert('Erro ao se comunicar com o servidor');
       }
+    }
 
+    async function markAllAsRead() {
       try {
         const res = await fetch('/api/v1/mark-as-read', {
           method: 'POST',

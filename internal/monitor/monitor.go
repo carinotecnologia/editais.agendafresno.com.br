@@ -37,6 +37,7 @@ type MonitorStatus struct {
 	LatestUnread     *ProcessEntry  `json:"latest_unread"`
 	LatestNoticeDate string         `json:"latest_notice_date"`
 	LastReadDate     string         `json:"last_read_date"`
+	LastReadID       string         `json:"last_read_id"`
 	EmailsSentToday  int            `json:"emails_sent_today"`
 	DailyEmailLimit  int            `json:"daily_email_limit"`
 	Items            []ProcessEntry `json:"items"`
@@ -126,8 +127,8 @@ func (m *Monitor) GetStatus() MonitorStatus {
 	emailsToday := m.status.EmailsSentToday
 	limit := m.status.DailyEmailLimit
 	lastReadDate := m.status.LastReadDate
+	lastReadID := m.status.LastReadID
 
-	// If DB available, refresh read state and email count
 	if m.store != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		if count, lim, err := m.store.GetEmailCountToday(ctx); err == nil {
@@ -136,6 +137,7 @@ func (m *Monitor) GetStatus() MonitorStatus {
 		}
 		if st, err := m.store.GetLastReadState(ctx); err == nil && st != nil {
 			lastReadDate = st.LastReadDate
+			lastReadID = st.LastReadID
 		}
 		cancel()
 	}
@@ -150,6 +152,7 @@ func (m *Monitor) GetStatus() MonitorStatus {
 		LatestUnread:     latestUnreadCopy,
 		LatestNoticeDate: m.status.LatestNoticeDate,
 		LastReadDate:     lastReadDate,
+		LastReadID:       lastReadID,
 		EmailsSentToday:  emailsToday,
 		DailyEmailLimit:  limit,
 		Items:            itemsCopy,
@@ -173,7 +176,7 @@ func (m *Monitor) MarkAllAsRead(username string) error {
 		_ = m.store.MarkNoticeAsRead(ctx, topItem.ID, topItem.Date, topItem.Title, username)
 	}
 
-	// Update in-memory state
+	m.status.LastReadID = topItem.ID
 	m.status.LastReadDate = topItem.Date
 	m.status.UnreadCount = 0
 	m.status.LatestUnread = nil
@@ -188,19 +191,19 @@ func (m *Monitor) MarkItemAsRead(id, username string) error {
 	m.status.mu.Lock()
 	defer m.status.mu.Unlock()
 
-	var targetItem *ProcessEntry
 	targetIdx := -1
 	for i, it := range m.status.Items {
 		if it.ID == id {
-			targetItem = &m.status.Items[i]
 			targetIdx = i
 			break
 		}
 	}
 
-	if targetItem == nil {
+	if targetIdx == -1 {
 		return fmt.Errorf("item nao encontrado")
 	}
+
+	targetItem := m.status.Items[targetIdx]
 
 	if m.store != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -208,18 +211,79 @@ func (m *Monitor) MarkItemAsRead(id, username string) error {
 		_ = m.store.MarkNoticeAsRead(ctx, targetItem.ID, targetItem.Date, targetItem.Title, username)
 	}
 
+	m.status.LastReadID = targetItem.ID
 	m.status.LastReadDate = targetItem.Date
-	// Mark this item and all items below it as read
+
 	unread := 0
 	var firstUnread *ProcessEntry
 	for i := range m.status.Items {
 		if i >= targetIdx {
 			m.status.Items[i].IsUnread = false
-		} else if m.status.Items[i].IsUnread {
+		} else {
+			m.status.Items[i].IsUnread = true
 			unread++
 			if firstUnread == nil {
 				firstUnread = &m.status.Items[i]
 			}
+		}
+	}
+	m.status.UnreadCount = unread
+	m.status.LatestUnread = firstUnread
+
+	return nil
+}
+
+// MarkItemAsUnread marca um item como não lido (ou seja, o último lido passa a ser o item imediatamente abaixo)
+func (m *Monitor) MarkItemAsUnread(id, username string) error {
+	m.status.mu.Lock()
+	defer m.status.mu.Unlock()
+
+	targetIdx := -1
+	for i, it := range m.status.Items {
+		if it.ID == id {
+			targetIdx = i
+			break
+		}
+	}
+
+	if targetIdx == -1 {
+		return fmt.Errorf("item nao encontrado")
+	}
+
+	var newLastRead *ProcessEntry
+	if targetIdx+1 < len(m.status.Items) {
+		newLastRead = &m.status.Items[targetIdx+1]
+	}
+
+	if m.store != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if newLastRead != nil {
+			_ = m.store.SetLastReadState(ctx, newLastRead.ID, newLastRead.Date, newLastRead.Title, username)
+		} else {
+			_ = m.store.ClearLastReadState(ctx, username)
+		}
+	}
+
+	if newLastRead != nil {
+		m.status.LastReadID = newLastRead.ID
+		m.status.LastReadDate = newLastRead.Date
+	} else {
+		m.status.LastReadID = ""
+		m.status.LastReadDate = ""
+	}
+
+	unread := 0
+	var firstUnread *ProcessEntry
+	for i := range m.status.Items {
+		if i <= targetIdx {
+			m.status.Items[i].IsUnread = true
+			unread++
+			if firstUnread == nil {
+				firstUnread = &m.status.Items[i]
+			}
+		} else {
+			m.status.Items[i].IsUnread = false
 		}
 	}
 	m.status.UnreadCount = unread
@@ -295,12 +359,12 @@ func (m *Monitor) Check() error {
 	m.status.LatestNoticeDate = entries[0].Date
 	m.status.TotalItems = len(entries)
 
-	// Determine read/unread based on DB AppState
 	var lastReadID string
 	if m.store != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		if st, err := m.store.GetLastReadState(ctx); err == nil && st != nil {
 			lastReadID = st.LastReadID
+			m.status.LastReadID = st.LastReadID
 			m.status.LastReadDate = st.LastReadDate
 		}
 		cancel()
@@ -329,7 +393,6 @@ func (m *Monitor) Check() error {
 	m.status.UnreadCount = unreadCount
 	m.status.LatestUnread = latestUnread
 
-	// Process notifications via DB & Notifier
 	m.handleNotifications(entries)
 
 	return nil

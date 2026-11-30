@@ -121,6 +121,7 @@ func main() {
 	mux.HandleFunc("/api/v1/auth/logout", s.handleLogout)
 	mux.HandleFunc("/api/v1/auth/me", s.handleMe)
 	mux.HandleFunc("/api/v1/mark-as-read", s.handleMarkAsRead)
+	mux.HandleFunc("/api/v1/mark-as-unread", s.handleMarkAsUnread)
 	mux.HandleFunc("/api/v1/status", s.handleStatusAPI)
 	mux.HandleFunc("/api/v1/check-now", s.handleCheckNow)
 	mux.HandleFunc("/healthz", s.handleHealthz)
@@ -171,14 +172,13 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Set auth cookie
 	http.SetCookie(w, &http.Cookie{
 		Name:     "editais_auth",
 		Value:    token,
 		Path:     "/",
 		MaxAge:   30 * 24 * 3600,
 		HttpOnly: true,
-		Secure:   false, // allow HTTP & HTTPS
+		Secure:   false,
 		SameSite: http.SameSiteLaxMode,
 	})
 
@@ -247,6 +247,40 @@ func (s *Server) handleMarkAsRead(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]interface{}{
 		"success": true,
 		"message": "Marcado como lido com sucesso",
+	})
+}
+
+func (s *Server) handleMarkAsUnread(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Metodo nao permitido", http.StatusMethodNotAllowed)
+		return
+	}
+
+	user, ok := s.auth.CheckRequestAuth(r)
+	if !ok {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		json.NewEncoder(w).Encode(map[string]string{"error": "Autenticacao necessaria"})
+		return
+	}
+
+	var req struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ID == "" {
+		http.Error(w, "ID obrigatorio", http.StatusBadRequest)
+		return
+	}
+
+	if err := s.mon.MarkItemAsUnread(req.ID, user); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"success": true,
+		"message": "Marcado como não lido com sucesso",
 	})
 }
 

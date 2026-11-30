@@ -226,3 +226,28 @@ func (s *Store) SeedExistingNotices(ctx context.Context, items []MonitoredNotice
 	_, err := s.collection.BulkWrite(ctx, models)
 	return err
 }
+
+// ClearLastReadState limpa o estado de lido (marcando todos ou a partir de um item como não lido)
+func (s *Store) ClearLastReadState(ctx context.Context, username string) error {
+	if s == nil || s.state == nil {
+		return nil
+	}
+	filter := bson.M{"_id": "global_state"}
+	update := bson.M{
+		"$set": bson.M{
+			"last_read_id":    "",
+			"last_read_date":  "",
+			"last_read_title": "",
+			"marked_read_at":  time.Now(),
+			"marked_by_user":  username,
+		},
+	}
+	opts := options.Update().SetUpsert(true)
+	_, err := s.state.UpdateOne(ctx, filter, update, opts)
+	return err
+}
+
+// SetLastReadState define explicitamente o estado do último lido
+func (s *Store) SetLastReadState(ctx context.Context, id, date, title, username string) error {
+	return s.MarkNoticeAsRead(ctx, id, date, title, username)
+}

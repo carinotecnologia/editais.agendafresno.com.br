@@ -7,8 +7,9 @@ WORKDIR /app
 RUN apk add --no-cache ca-certificates git
 
 # Cache dependencies
-COPY go.mod go.sum ./
-RUN go mod download
+COPY go.mod ./
+COPY go.sum* ./
+RUN go mod download || true
 
 # Copy source
 COPY . .

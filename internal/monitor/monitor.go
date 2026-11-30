@@ -18,10 +18,12 @@ import (
 )
 
 type ProcessEntry struct {
+	ID          string `json:"id"`
 	Date        string `json:"date"`
 	Title       string `json:"title"`
 	Link        string `json:"link"`
 	IsLatest    bool   `json:"is_latest"`
+	IsUnread    bool   `json:"is_unread"`
 	FirstSeenAt string `json:"first_seen_at"`
 }
 
@@ -30,13 +32,17 @@ type MonitorStatus struct {
 	LastStatus       string         `json:"last_status"`
 	LastError        string         `json:"last_error"`
 	TotalItems       int            `json:"total_items"`
+	UnreadCount      int            `json:"unread_count"`
 	LatestEntry      *ProcessEntry  `json:"latest_entry"`
+	LatestUnread     *ProcessEntry  `json:"latest_unread"`
 	LatestNoticeDate string         `json:"latest_notice_date"`
+	LastReadDate     string         `json:"last_read_date"`
 	EmailsSentToday  int            `json:"emails_sent_today"`
 	DailyEmailLimit  int            `json:"daily_email_limit"`
 	Items            []ProcessEntry `json:"items"`
 	CheckIntervalHrs int            `json:"check_interval_hrs"`
 	TargetURL        string         `json:"target_url"`
+	IsAuthenticated  bool           `json:"is_authenticated"`
 	mu               sync.RWMutex
 }
 
@@ -53,7 +59,7 @@ type Monitor struct {
 
 func NewMonitor(targetURL string, interval time.Duration, store *db.Store, notif *notifier.Notifier) *Monitor {
 	tr := &http.Transport{
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, // ICP-Brasil
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 	}
 	client := &http.Client{
 		Transport: tr,
@@ -78,7 +84,6 @@ func NewMonitor(targetURL string, interval time.Duration, store *db.Store, notif
 }
 
 func (m *Monitor) Start() {
-	// First check immediately
 	m.Check()
 
 	ticker := time.NewTicker(m.interval)
@@ -112,14 +117,25 @@ func (m *Monitor) GetStatus() MonitorStatus {
 		latestCopy = &le
 	}
 
-	// Fetch fresh email count if store configured
+	var latestUnreadCopy *ProcessEntry
+	if m.status.LatestUnread != nil {
+		lu := *m.status.LatestUnread
+		latestUnreadCopy = &lu
+	}
+
 	emailsToday := m.status.EmailsSentToday
 	limit := m.status.DailyEmailLimit
+	lastReadDate := m.status.LastReadDate
+
+	// If DB available, refresh read state and email count
 	if m.store != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		if count, lim, err := m.store.GetEmailCountToday(ctx); err == nil {
 			emailsToday = count
 			limit = lim
+		}
+		if st, err := m.store.GetLastReadState(ctx); err == nil && st != nil {
+			lastReadDate = st.LastReadDate
 		}
 		cancel()
 	}
@@ -129,14 +145,87 @@ func (m *Monitor) GetStatus() MonitorStatus {
 		LastStatus:       m.status.LastStatus,
 		LastError:        m.status.LastError,
 		TotalItems:       m.status.TotalItems,
+		UnreadCount:      m.status.UnreadCount,
 		LatestEntry:      latestCopy,
+		LatestUnread:     latestUnreadCopy,
 		LatestNoticeDate: m.status.LatestNoticeDate,
+		LastReadDate:     lastReadDate,
 		EmailsSentToday:  emailsToday,
 		DailyEmailLimit:  limit,
 		Items:            itemsCopy,
 		CheckIntervalHrs: m.status.CheckIntervalHrs,
 		TargetURL:        m.status.TargetURL,
 	}
+}
+
+func (m *Monitor) MarkAllAsRead(username string) error {
+	m.status.mu.Lock()
+	defer m.status.mu.Unlock()
+
+	if len(m.status.Items) == 0 {
+		return nil
+	}
+
+	topItem := m.status.Items[0]
+	if m.store != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = m.store.MarkNoticeAsRead(ctx, topItem.ID, topItem.Date, topItem.Title, username)
+	}
+
+	// Update in-memory state
+	m.status.LastReadDate = topItem.Date
+	m.status.UnreadCount = 0
+	m.status.LatestUnread = nil
+	for i := range m.status.Items {
+		m.status.Items[i].IsUnread = false
+	}
+
+	return nil
+}
+
+func (m *Monitor) MarkItemAsRead(id, username string) error {
+	m.status.mu.Lock()
+	defer m.status.mu.Unlock()
+
+	var targetItem *ProcessEntry
+	targetIdx := -1
+	for i, it := range m.status.Items {
+		if it.ID == id {
+			targetItem = &m.status.Items[i]
+			targetIdx = i
+			break
+		}
+	}
+
+	if targetItem == nil {
+		return fmt.Errorf("item nao encontrado")
+	}
+
+	if m.store != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = m.store.MarkNoticeAsRead(ctx, targetItem.ID, targetItem.Date, targetItem.Title, username)
+	}
+
+	m.status.LastReadDate = targetItem.Date
+	// Mark this item and all items below it as read
+	unread := 0
+	var firstUnread *ProcessEntry
+	for i := range m.status.Items {
+		if i >= targetIdx {
+			m.status.Items[i].IsUnread = false
+		} else if m.status.Items[i].IsUnread {
+			unread++
+			if firstUnread == nil {
+				firstUnread = &m.status.Items[i]
+			}
+		}
+	}
+	m.status.UnreadCount = unread
+	m.status.LatestUnread = firstUnread
+
+	return nil
 }
 
 func (m *Monitor) Check() error {
@@ -204,8 +293,41 @@ func (m *Monitor) Check() error {
 	entries[0].IsLatest = true
 	m.status.LatestEntry = &entries[0]
 	m.status.LatestNoticeDate = entries[0].Date
-	m.status.Items = entries
 	m.status.TotalItems = len(entries)
+
+	// Determine read/unread based on DB AppState
+	var lastReadID string
+	if m.store != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		if st, err := m.store.GetLastReadState(ctx); err == nil && st != nil {
+			lastReadID = st.LastReadID
+			m.status.LastReadDate = st.LastReadDate
+		}
+		cancel()
+	}
+
+	unreadCount := 0
+	var latestUnread *ProcessEntry
+	hitRead := false
+
+	for i := range entries {
+		if lastReadID != "" && entries[i].ID == lastReadID {
+			hitRead = true
+		}
+		if !hitRead && lastReadID != "" {
+			entries[i].IsUnread = true
+			unreadCount++
+			if latestUnread == nil {
+				latestUnread = &entries[i]
+			}
+		} else {
+			entries[i].IsUnread = false
+		}
+	}
+
+	m.status.Items = entries
+	m.status.UnreadCount = unreadCount
+	m.status.LatestUnread = latestUnread
 
 	// Process notifications via DB & Notifier
 	m.handleNotifications(entries)
@@ -221,17 +343,12 @@ func (m *Monitor) handleNotifications(entries []ProcessEntry) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	// If initial cold start, populate database with existing items without sending massive blast
 	if m.isInit {
 		m.isInit = false
 		var dbItems []db.MonitoredNotice
 		for _, e := range entries {
-			key := fmt.Sprintf("%s_%s", e.Date, sanitizeKey(e.Title))
-			if e.Link != "" {
-				key = e.Link
-			}
 			dbItems = append(dbItems, db.MonitoredNotice{
-				ID:          key,
+				ID:          e.ID,
 				Date:        e.Date,
 				Title:       e.Title,
 				Link:        e.Link,
@@ -245,12 +362,8 @@ func (m *Monitor) handleNotifications(entries []ProcessEntry) {
 		return
 	}
 
-	// Normal check: verify if there is any new notice
 	for _, e := range entries {
-		key := fmt.Sprintf("%s_%s", e.Date, sanitizeKey(e.Title))
-		if e.Link != "" {
-			key = e.Link
-		}
+		key := e.ID
 
 		isNew, err := m.store.IsNoticeNew(ctx, key)
 		if err != nil {
@@ -261,7 +374,6 @@ func (m *Monitor) handleNotifications(entries []ProcessEntry) {
 		if isNew {
 			log.Printf("[MONITOR] 🚨 NOVO AVISO IDENTIFICADO! [%s] %s", e.Date, e.Title)
 
-			// Save to DB first
 			noticeDoc := db.MonitoredNotice{
 				ID:          key,
 				Date:        e.Date,
@@ -274,7 +386,6 @@ func (m *Monitor) handleNotifications(entries []ProcessEntry) {
 				log.Printf("[MONITOR] Erro salvando novo aviso: %v", err)
 			}
 
-			// Check daily email limit (100)
 			canSend, countToday, err := m.store.CanSendEmail(ctx)
 			if err != nil {
 				log.Printf("[MONITOR] Erro checando limite diário de email: %v", err)
@@ -282,16 +393,14 @@ func (m *Monitor) handleNotifications(entries []ProcessEntry) {
 			}
 
 			if !canSend {
-				log.Printf("[MONITOR] ⚠️ Limite diário de emails atingido (%d/100)! Notificação retida para proteger a cota OCI Free Tier.", countToday)
+				log.Printf("[MONITOR] ⚠️ Limite diário de emails atingido (%d/100)! Notificação retida.", countToday)
 				continue
 			}
 
-			// Send email notification
 			sendErr := m.notifier.SendNoticeAlert(e.Date, e.Title, e.Link, countToday+1, 100)
 			if sendErr != nil {
 				log.Printf("[MONITOR] Falha ao enviar email pelo OCI Email Delivery: %v", sendErr)
 			} else {
-				// Increment counter in DB and mark notice as notified
 				if newCount, err := m.store.IncrementEmailCount(ctx); err == nil {
 					m.status.EmailsSentToday = newCount
 				}
@@ -351,7 +460,12 @@ func ParseAcompanhamento(html string) []ProcessEntry {
 		}
 
 		if title != "" {
+			uniqueID := link
+			if uniqueID == "" {
+				uniqueID = fmt.Sprintf("%s_%s", dateMatch, sanitizeKey(title))
+			}
 			entries = append(entries, ProcessEntry{
+				ID:    uniqueID,
 				Date:  dateMatch,
 				Title: title,
 				Link:  link,

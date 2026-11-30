@@ -15,6 +15,7 @@ type Store struct {
 	client     *mongo.Client
 	collection *mongo.Collection
 	counters   *mongo.Collection
+	state      *mongo.Collection
 }
 
 type EmailCounter struct {
@@ -34,9 +35,18 @@ type MonitoredNotice struct {
 	NotifiedAt  time.Time `bson:"notified_at,omitempty"`
 }
 
+type AppState struct {
+	ID            string    `bson:"_id"` // "global_state"
+	LastReadID    string    `bson:"last_read_id"`
+	LastReadDate  string    `bson:"last_read_date"`
+	LastReadTitle string    `bson:"last_read_title"`
+	MarkedReadAt  time.Time `bson:"marked_read_at"`
+	MarkedByUser  string    `bson:"marked_by_user"`
+}
+
 func NewStore(uri, dbName, collectionName string) (*Store, error) {
 	if uri == "" {
-		return nil, nil // Modo sem persistência se não configurado
+		return nil, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -53,6 +63,7 @@ func NewStore(uri, dbName, collectionName string) (*Store, error) {
 	database := client.Database(dbName)
 	noticesCol := database.Collection(collectionName)
 	countersCol := database.Collection(collectionName + "_email_counters")
+	stateCol := database.Collection(collectionName + "_state")
 
 	log.Printf("[DB] Conectado ao MongoDB! Database: %s, Collection: %s", dbName, collectionName)
 
@@ -60,7 +71,44 @@ func NewStore(uri, dbName, collectionName string) (*Store, error) {
 		client:     client,
 		collection: noticesCol,
 		counters:   countersCol,
+		state:      stateCol,
 	}, nil
+}
+
+// GetLastReadState retorna qual foi o último comunicado marcado como lido
+func (s *Store) GetLastReadState(ctx context.Context) (*AppState, error) {
+	if s == nil || s.state == nil {
+		return nil, nil
+	}
+	var state AppState
+	err := s.state.FindOne(ctx, bson.M{"_id": "global_state"}).Decode(&state)
+	if err != nil {
+		if err == mongo.ErrNoDocuments {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &state, nil
+}
+
+// MarkNoticeAsRead marca um comunicado (e todos até ele) como lido
+func (s *Store) MarkNoticeAsRead(ctx context.Context, id, date, title, username string) error {
+	if s == nil || s.state == nil {
+		return nil
+	}
+	filter := bson.M{"_id": "global_state"}
+	update := bson.M{
+		"$set": bson.M{
+			"last_read_id":    id,
+			"last_read_date":  date,
+			"last_read_title": title,
+			"marked_read_at":  time.Now(),
+			"marked_by_user":  username,
+		},
+	}
+	opts := options.Update().SetUpsert(true)
+	_, err := s.state.UpdateOne(ctx, filter, update, opts)
+	return err
 }
 
 // GetEmailCountToday retorna quantidade de emails enviados hoje e o limite (100)
@@ -169,7 +217,7 @@ func (s *Store) SeedExistingNotices(ctx context.Context, items []MonitoredNotice
 					"title":         it.Title,
 					"link":          it.Link,
 					"first_seen_at": it.FirstSeenAt,
-					"notified":      true, // Já existentes são marcados como já notificados
+					"notified":      true,
 				},
 			}).
 			SetUpsert(true)

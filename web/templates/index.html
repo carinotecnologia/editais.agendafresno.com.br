@@ -18,7 +18,12 @@
       </div>
       <div class="header-status">
         <span class="status-indicator live"></span>
-        <span class="status-text">Monitoramento Ativo (a cada {{ .CheckIntervalHrs }}h)</span>
+        <span class="status-text">Monitorando a cada {{ .CheckIntervalHrs }}h</span>
+        {{ if .IsAuthenticated }}
+          <button id="btnLogout" class="btn-auth-nav" onclick="logout()">Sair</button>
+        {{ else }}
+          <button id="btnLogin" class="btn-auth-nav" onclick="openLoginModal()">Entrar</button>
+        {{ end }}
       </div>
     </div>
   </header>
@@ -29,13 +34,26 @@
       <!-- Informações do Processo -->
       <section class="hero-card">
         <div class="hero-header">
-          <span class="tag-category">PROCESSO SELETIVO OFICIAIS TÉCNICOS TEMPORÁRIOS</span>
+          <div class="header-top-row">
+            <span class="tag-category">PROCESSO SELETIVO OFICIAIS TÉCNICOS TEMPORÁRIOS</span>
+            {{ if .IsAuthenticated }}
+              <span class="auth-pill">Autenticado como Admin</span>
+            {{ end }}
+          </div>
           <h1>Seleção de Oficiais Técnicos Temporários de Diversas Áreas - 2026</h1>
           
           <div class="metrics-grid">
             <div class="metric-box">
               <span class="metric-label">📅 Última Atualização no Portal</span>
               <span class="metric-val highlight">{{ if .LatestNoticeDate }}{{ .LatestNoticeDate }}{{ else }}13/11/2026{{ end }}</span>
+              {{ if .LastReadDate }}
+                <span class="metric-sub">Último lido: {{ .LastReadDate }}</span>
+              {{ end }}
+            </div>
+            <div class="metric-box">
+              <span class="metric-label">🔔 Novas Publicações Não Lidas</span>
+              <span class="metric-val {{ if gt .UnreadCount 0 }}text-alert{{ end }}">{{ .UnreadCount }}</span>
+              <span class="metric-sub">{{ if eq .UnreadCount 0 }}Tudo lido e em dia{{ else }}Avisos pendentes de leitura{{ end }}</span>
             </div>
             <div class="metric-box">
               <span class="metric-label">📧 Notificações Enviadas Hoje</span>
@@ -55,19 +73,40 @@
           </p>
         </div>
 
-        {{ if .LatestEntry }}
-        <!-- DESTAQUE DA ÚLTIMA ATUALIZAÇÃO -->
-        <div class="latest-alert-card">
+        {{ if .LatestUnread }}
+        <!-- DESTAQUE DA ÚLTIMA ATUALIZAÇÃO NÃO LIDA -->
+        <div class="latest-alert-card unread-hero">
           <div class="latest-badge-strip">
             <span class="pulse-icon">🚨</span>
-            <span class="badge-title">ÚLTIMA ATUALIZAÇÃO REGISTRADA</span>
-            <span class="badge-date">{{ .LatestEntry.Date }}</span>
+            <span class="badge-title">NOVA PUBLICAÇÃO NÃO LIDA</span>
+            <span class="badge-date">{{ .LatestUnread.Date }}</span>
           </div>
           <div class="latest-content">
-            <h2 class="latest-title">{{ .LatestEntry.Title }}</h2>
+            <h2 class="latest-title">{{ .LatestUnread.Title }}</h2>
+            <div class="card-actions">
+              {{ if .LatestUnread.Link }}
+                <a href="{{ .LatestUnread.Link }}" target="_blank" rel="noopener" class="btn btn-download">
+                  📄 Baixar Documento Oficial (PDF) ↗
+                </a>
+              {{ end }}
+              <button class="btn btn-mark-read" onclick="markAsRead('{{ .LatestUnread.ID }}')">
+                ✓ Marcar como Lida
+              </button>
+            </div>
+          </div>
+        </div>
+        {{ else if and .LatestEntry (eq .UnreadCount 0) }}
+        <!-- ESTADO QUANDO TUDO JÁ FOI LIDO -->
+        <div class="all-read-card">
+          <div class="all-read-badge">
+            <span class="check-icon">✓</span>
+            <span>Todas as publicações já foram marcadas como lidas</span>
+          </div>
+          <p class="all-read-subtitle">Último aviso lido: <strong>{{ .LatestEntry.Date }}</strong> — {{ .LatestEntry.Title }}</p>
+          <div class="all-read-actions">
             {{ if .LatestEntry.Link }}
-              <a href="{{ .LatestEntry.Link }}" target="_blank" rel="noopener" class="btn btn-download">
-                📄 Baixar Documento Oficial (PDF) ↗
+              <a href="{{ .LatestEntry.Link }}" target="_blank" rel="noopener" class="btn-subtle">
+                Ver Documento (PDF) ↗
               </a>
             {{ end }}
           </div>
@@ -78,19 +117,28 @@
       <!-- Linha do Tempo de Publicações -->
       <section class="timeline-section">
         <div class="section-title-row">
-          <h2>Linha do Tempo de Acompanhamento ({{ .TotalItems }} Publicações)</h2>
-          <span class="order-hint">Ordenado cronologicamente (da mais recente à mais antiga)</span>
+          <div>
+            <h2>Linha do Tempo de Acompanhamento ({{ .TotalItems }} Publicações)</h2>
+            <span class="order-hint">Ordenado da mais recente à mais antiga</span>
+          </div>
+          {{ if gt .UnreadCount 0 }}
+            <button class="btn-mark-all" onclick="markAllAsRead()">
+              ✓ Marcar todas como lidas
+            </button>
+          {{ end }}
         </div>
 
         <div class="timeline-table">
           {{ range $idx, $item := .Items }}
-            <article class="timeline-row {{ if $item.IsLatest }}row-highlight-latest{{ end }}">
+            <article class="timeline-row {{ if $item.IsUnread }}row-unread{{ end }}">
               <div class="date-col">
-                <span class="date-bubble {{ if $item.IsLatest }}bubble-latest{{ end }}">
+                <span class="date-bubble {{ if $item.IsUnread }}bubble-unread{{ end }}">
                   {{ $item.Date }}
                 </span>
-                {{ if $item.IsLatest }}
-                  <span class="micro-badge">NOVO</span>
+                {{ if $item.IsUnread }}
+                  <span class="micro-badge unread-badge">NÃO LIDA</span>
+                {{ else }}
+                  <span class="micro-badge read-badge">LIDA</span>
                 {{ end }}
               </div>
 
@@ -106,6 +154,12 @@
                 {{ else }}
                   <span class="no-doc">Aviso</span>
                 {{ end }}
+
+                {{ if $item.IsUnread }}
+                  <button class="btn-action-read" onclick="markAsRead('{{ $item.ID }}')" title="Marcar como lida">
+                    ✓ Lida
+                  </button>
+                {{ end }}
               </div>
             </article>
           {{ else }}
@@ -119,11 +173,133 @@
     </div>
   </main>
 
+  <!-- Modal de Login -->
+  <div id="loginModal" class="modal-overlay" style="display: none;">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h3>Acesso Administrativo</h3>
+        <button class="btn-close" onclick="closeLoginModal()">&times;</button>
+      </div>
+      <form id="loginForm" onsubmit="handleLoginSubmit(event)">
+        <div class="form-group">
+          <label for="username">Usuário</label>
+          <input type="text" id="username" required autocomplete="username" placeholder="Digite seu usuário">
+        </div>
+        <div class="form-group">
+          <label for="password">Senha</label>
+          <input type="password" id="password" required autocomplete="current-password" placeholder="Digite sua senha">
+        </div>
+        <div id="loginError" class="login-error" style="display: none;"></div>
+        <div class="modal-footer">
+          <button type="button" class="btn-secondary" onclick="closeLoginModal()">Cancelar</button>
+          <button type="submit" class="btn-primary" id="btnLoginSubmit">Entrar</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <footer class="footer">
     <div class="container footer-content">
       <p>Monitor de Editais & Publicações Oficiais • Integrado a <a href="https://agendafresno.com.br" target="_blank">agendafresno.com.br</a></p>
       <p class="footer-sub">Verificação automatizada a cada {{ .CheckIntervalHrs }} horas direto do portal oficial do Exército Brasileiro com alerta instantâneo por e-mail.</p>
     </div>
   </footer>
+
+  <script>
+    function openLoginModal() {
+      document.getElementById('loginModal').style.display = 'flex';
+      document.getElementById('username').focus();
+    }
+    function closeLoginModal() {
+      document.getElementById('loginModal').style.display = 'none';
+      document.getElementById('loginError').style.display = 'none';
+    }
+
+    async function handleLoginSubmit(e) {
+      e.preventDefault();
+      const user = document.getElementById('username').value;
+      const pass = document.getElementById('password').value;
+      const errEl = document.getElementById('loginError');
+      const btn = document.getElementById('btnLoginSubmit');
+
+      btn.disabled = true;
+      btn.textContent = 'Autenticando...';
+      errEl.style.display = 'none';
+
+      try {
+        const res = await fetch('/api/v1/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: user, password: pass })
+        });
+        const data = await res.json();
+        if (res.ok && data.success) {
+          window.location.reload();
+        } else {
+          errEl.textContent = data.error || 'Credenciais inválidas';
+          errEl.style.display = 'block';
+        }
+      } catch (err) {
+        errEl.textContent = 'Erro ao conectar ao servidor';
+        errEl.style.display = 'block';
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Entrar';
+      }
+    }
+
+    async function logout() {
+      await fetch('/api/v1/auth/logout', { method: 'POST' });
+      window.location.reload();
+    }
+
+    async function markAsRead(id) {
+      const isAuth = {{ .IsAuthenticated }};
+      if (!isAuth) {
+        openLoginModal();
+        return;
+      }
+
+      try {
+        const res = await fetch('/api/v1/mark-as-read', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: id })
+        });
+        if (res.ok) {
+          window.location.reload();
+        } else if (res.status === 401) {
+          openLoginModal();
+        } else {
+          alert('Erro ao marcar publicação como lida');
+        }
+      } catch (err) {
+        alert('Erro ao se comunicar com o servidor');
+      }
+    }
+
+    async function markAllAsRead() {
+      const isAuth = {{ .IsAuthenticated }};
+      if (!isAuth) {
+        openLoginModal();
+        return;
+      }
+
+      try {
+        const res = await fetch('/api/v1/mark-as-read', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ all: true })
+        });
+        if (res.ok) {
+          window.location.reload();
+        } else if (res.status === 401) {
+          openLoginModal();
+        }
+      } catch (err) {
+        alert('Erro ao se comunicar com o servidor');
+      }
+    }
+  </script>
 </body>
 </html>

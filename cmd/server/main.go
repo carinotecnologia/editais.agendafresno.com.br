@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/carinotecnologia/editais.agendafresno.com.br/internal/auth"
 	"github.com/carinotecnologia/editais.agendafresno.com.br/internal/db"
 	"github.com/carinotecnologia/editais.agendafresno.com.br/internal/monitor"
 	"github.com/carinotecnologia/editais.agendafresno.com.br/internal/notifier"
@@ -21,6 +22,7 @@ const (
 
 type Server struct {
 	mon  *monitor.Monitor
+	auth *auth.Service
 	tmpl *template.Template
 }
 
@@ -58,6 +60,13 @@ func main() {
 		log.Printf("[MAIN] Aviso: falha ao inicializar MongoDB (%v). Continuando sem persistencia.", err)
 	}
 
+	// Auth Service initialization
+	authSvc := auth.NewService(auth.Config{
+		AdminUser:  os.Getenv("ADMIN_USER"),
+		AdminPass:  os.Getenv("ADMIN_PASS"),
+		AuthSecret: os.Getenv("AUTH_SECRET"),
+	})
+
 	// Email Notifier initialization
 	notifCfg := notifier.EmailConfig{
 		SMTPHost: os.Getenv("SMTP_HOST"),
@@ -73,8 +82,6 @@ func main() {
 	notif := notifier.NewNotifier(notifCfg)
 	if notif.IsConfigured() {
 		log.Printf("[MAIN] OCI Email Delivery configurado! Sender: %s -> Destino: %s", notifCfg.From, notifCfg.To)
-	} else {
-		log.Printf("[MAIN] OCI Email Delivery nao configurado completamente.")
 	}
 
 	mon := monitor.NewMonitor(targetURL, interval, store, notif)
@@ -98,6 +105,7 @@ func main() {
 
 	s := &Server{
 		mon:  mon,
+		auth: authSvc,
 		tmpl: tmpl,
 	}
 
@@ -109,12 +117,15 @@ func main() {
 
 	// Routes
 	mux.HandleFunc("/", s.handleIndex)
+	mux.HandleFunc("/api/v1/auth/login", s.handleLogin)
+	mux.HandleFunc("/api/v1/auth/logout", s.handleLogout)
+	mux.HandleFunc("/api/v1/auth/me", s.handleMe)
+	mux.HandleFunc("/api/v1/mark-as-read", s.handleMarkAsRead)
 	mux.HandleFunc("/api/v1/status", s.handleStatusAPI)
 	mux.HandleFunc("/api/v1/check-now", s.handleCheckNow)
 	mux.HandleFunc("/healthz", s.handleHealthz)
 
 	log.Printf("Starting editais.agendafresno.com.br on port :%s", port)
-	log.Printf("Monitoring: %s every %s", targetURL, interval)
 
 	if err := http.ListenAndServe(":"+port, mux); err != nil {
 		log.Fatalf("Server failed: %v", err)
@@ -127,14 +138,123 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	status := s.mon.GetStatus()
+	_, isAuth := s.auth.CheckRequestAuth(r)
+	status.IsAuthenticated = isAuth
+
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if err := s.tmpl.Execute(w, status); err != nil {
 		http.Error(w, "Erro ao renderizar template: "+err.Error(), http.StatusInternalServerError)
 	}
 }
 
+func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Metodo nao permitido", http.StatusMethodNotAllowed)
+		return
+	}
+
+	var req struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "Dados invalidos", http.StatusBadRequest)
+		return
+	}
+
+	token, err := s.auth.Authenticate(req.Username, req.Password)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		json.NewEncoder(w).Encode(map[string]string{"error": "Usuário ou senha incorretos"})
+		return
+	}
+
+	// Set auth cookie
+	http.SetCookie(w, &http.Cookie{
+		Name:     "editais_auth",
+		Value:    token,
+		Path:     "/",
+		MaxAge:   30 * 24 * 3600,
+		HttpOnly: true,
+		Secure:   false, // allow HTTP & HTTPS
+		SameSite: http.SameSiteLaxMode,
+	})
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"success":  true,
+		"token":    token,
+		"username": req.Username,
+	})
+}
+
+func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     "editais_auth",
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+	})
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]bool{"success": true})
+}
+
+func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
+	user, ok := s.auth.CheckRequestAuth(r)
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"authenticated": ok,
+		"username":      user,
+	})
+}
+
+func (s *Server) handleMarkAsRead(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Metodo nao permitido", http.StatusMethodNotAllowed)
+		return
+	}
+
+	user, ok := s.auth.CheckRequestAuth(r)
+	if !ok {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		json.NewEncoder(w).Encode(map[string]string{"error": "Autenticacao necessaria"})
+		return
+	}
+
+	var req struct {
+		ID  string `json:"id"`
+		All bool   `json:"all"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+
+	if req.All || req.ID == "" {
+		if err := s.mon.MarkAllAsRead(user); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+	} else {
+		if err := s.mon.MarkItemAsRead(req.ID, user); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"success": true,
+		"message": "Marcado como lido com sucesso",
+	})
+}
+
 func (s *Server) handleStatusAPI(w http.ResponseWriter, r *http.Request) {
 	status := s.mon.GetStatus()
+	_, isAuth := s.auth.CheckRequestAuth(r)
+	status.IsAuthenticated = isAuth
+
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	json.NewEncoder(w).Encode(status)
 }

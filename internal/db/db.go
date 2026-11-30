@@ -251,3 +251,45 @@ func (s *Store) ClearLastReadState(ctx context.Context, username string) error {
 func (s *Store) SetLastReadState(ctx context.Context, id, date, title, username string) error {
 	return s.MarkNoticeAsRead(ctx, id, date, title, username)
 }
+
+// NotificationSettings armazena configurações configuráveis pelo admin
+type NotificationSettings struct {
+	ID        string    `bson:"_id"` // "notification_settings"
+	EmailTo   string    `bson:"email_to"`
+	UpdatedAt time.Time `bson:"updated_at"`
+	UpdatedBy string    `bson:"updated_by"`
+}
+
+// GetNotificationEmail retorna o email cadastrado pelo admin ou vazio
+func (s *Store) GetNotificationEmail(ctx context.Context) (string, error) {
+	if s == nil || s.state == nil {
+		return "", nil
+	}
+	var settings NotificationSettings
+	err := s.state.FindOne(ctx, bson.M{"_id": "notification_settings"}).Decode(&settings)
+	if err != nil {
+		if err == mongo.ErrNoDocuments {
+			return "", nil
+		}
+		return "", err
+	}
+	return settings.EmailTo, nil
+}
+
+// SetNotificationEmail salva ou atualiza o email de notificação cadastrado pelo admin
+func (s *Store) SetNotificationEmail(ctx context.Context, email, username string) error {
+	if s == nil || s.state == nil {
+		return nil
+	}
+	filter := bson.M{"_id": "notification_settings"}
+	update := bson.M{
+		"$set": bson.M{
+			"email_to":   email,
+			"updated_at": time.Now(),
+			"updated_by": username,
+		},
+	}
+	opts := options.Update().SetUpsert(true)
+	_, err := s.state.UpdateOne(ctx, filter, update, opts)
+	return err
+}

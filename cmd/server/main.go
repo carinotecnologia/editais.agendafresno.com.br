@@ -68,20 +68,21 @@ func main() {
 	})
 
 	// Email Notifier initialization
+	defaultTo := os.Getenv("EMAIL_TO")
 	notifCfg := notifier.EmailConfig{
 		SMTPHost: os.Getenv("SMTP_HOST"),
 		SMTPPort: os.Getenv("SMTP_PORT"),
 		SMTPUser: os.Getenv("SMTP_USER"),
 		SMTPPass: os.Getenv("SMTP_PASS"),
 		From:     os.Getenv("EMAIL_FROM"),
-		To:       os.Getenv("EMAIL_TO"),
+		To:       defaultTo,
 	}
 	if notifCfg.SMTPPort == "" {
 		notifCfg.SMTPPort = "587"
 	}
 	notif := notifier.NewNotifier(notifCfg)
 	if notif.IsConfigured() {
-		log.Printf("[MAIN] OCI Email Delivery configurado! Sender: %s -> Destino: %s", notifCfg.From, notifCfg.To)
+		log.Printf("[MAIN] OCI Email Delivery configurado! Sender: %s -> Destino Inicial: %s", notifCfg.From, notifCfg.To)
 	}
 
 	mon := monitor.NewMonitor(targetURL, interval, store, notif)
@@ -122,6 +123,8 @@ func main() {
 	mux.HandleFunc("/api/v1/auth/me", s.handleMe)
 	mux.HandleFunc("/api/v1/mark-as-read", s.handleMarkAsRead)
 	mux.HandleFunc("/api/v1/mark-as-unread", s.handleMarkAsUnread)
+	mux.HandleFunc("/api/v1/settings/email", s.handleNotificationEmail)
+	mux.HandleFunc("/api/v1/test-email", s.handleTestEmail)
 	mux.HandleFunc("/api/v1/status", s.handleStatusAPI)
 	mux.HandleFunc("/api/v1/check-now", s.handleCheckNow)
 	mux.HandleFunc("/healthz", s.handleHealthz)
@@ -281,6 +284,84 @@ func (s *Server) handleMarkAsUnread(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]interface{}{
 		"success": true,
 		"message": "Marcado como não lido com sucesso",
+	})
+}
+
+func (s *Server) handleNotificationEmail(w http.ResponseWriter, r *http.Request) {
+	user, ok := s.auth.CheckRequestAuth(r)
+	if !ok {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		json.NewEncoder(w).Encode(map[string]string{"error": "Autenticacao necessaria"})
+		return
+	}
+
+	if r.Method == http.MethodGet {
+		email := s.mon.GetNotificationEmail()
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]string{"email": email})
+		return
+	}
+
+	if r.Method == http.MethodPost {
+		var req struct {
+			Email string `json:"email"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Email == "" {
+			http.Error(w, "Email inválido", http.StatusBadRequest)
+			return
+		}
+		if err := s.mon.SetNotificationEmail(req.Email, user); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"success": true,
+			"message": "Email de notificação atualizado com sucesso",
+			"email":   req.Email,
+		})
+		return
+	}
+
+	http.Error(w, "Metodo nao permitido", http.StatusMethodNotAllowed)
+}
+
+func (s *Server) handleTestEmail(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Metodo nao permitido", http.StatusMethodNotAllowed)
+		return
+	}
+
+	_, ok := s.auth.CheckRequestAuth(r)
+	if !ok {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		json.NewEncoder(w).Encode(map[string]string{"error": "Autenticacao necessaria"})
+		return
+	}
+
+	var req struct {
+		Email string `json:"email"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+
+	sentCount, err := s.mon.SendTestEmail(req.Email)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		return
+	}
+
+	status := s.mon.GetStatus()
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"success":           true,
+		"message":           "Disparo de teste realizado com sucesso!",
+		"sent_count":        sentCount,
+		"emails_sent_today": status.EmailsSentToday,
+		"daily_limit":       status.DailyEmailLimit,
 	})
 }
 

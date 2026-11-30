@@ -38,6 +38,7 @@ type MonitorStatus struct {
 	LatestNoticeDate string         `json:"latest_notice_date"`
 	LastReadDate     string         `json:"last_read_date"`
 	LastReadID       string         `json:"last_read_id"`
+	NotificationEmail string        `json:"notification_email"`
 	EmailsSentToday  int            `json:"emails_sent_today"`
 	DailyEmailLimit  int            `json:"daily_email_limit"`
 	Items            []ProcessEntry `json:"items"`
@@ -67,6 +68,11 @@ func NewMonitor(targetURL string, interval time.Duration, store *db.Store, notif
 		Timeout:   30 * time.Second,
 	}
 
+	notifEmail := ""
+	if notif != nil {
+		notifEmail = notif.GetRecipient()
+	}
+
 	return &Monitor{
 		targetURL: targetURL,
 		client:    client,
@@ -76,15 +82,28 @@ func NewMonitor(targetURL string, interval time.Duration, store *db.Store, notif
 		notifier:  notif,
 		isInit:    true,
 		status: &MonitorStatus{
-			TargetURL:        targetURL,
-			CheckIntervalHrs: int(interval.Hours()),
-			LastStatus:       "Inicializando monitor...",
-			DailyEmailLimit:  100,
+			TargetURL:         targetURL,
+			CheckIntervalHrs:  int(interval.Hours()),
+			LastStatus:        "Inicializando monitor...",
+			DailyEmailLimit:   100,
+			NotificationEmail: notifEmail,
 		},
 	}
 }
 
 func (m *Monitor) Start() {
+	// Sync notification email from db if present
+	if m.store != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		if em, err := m.store.GetNotificationEmail(ctx); err == nil && em != "" {
+			if m.notifier != nil {
+				m.notifier.SetRecipient(em)
+			}
+			m.status.NotificationEmail = em
+		}
+		cancel()
+	}
+
 	m.Check()
 
 	ticker := time.NewTicker(m.interval)
@@ -103,6 +122,32 @@ func (m *Monitor) Start() {
 
 func (m *Monitor) Stop() {
 	close(m.stopCh)
+}
+
+func (m *Monitor) SetNotificationEmail(email, username string) error {
+	m.status.mu.Lock()
+	defer m.status.mu.Unlock()
+
+	email = strings.TrimSpace(email)
+	if m.store != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := m.store.SetNotificationEmail(ctx, email, username); err != nil {
+			return err
+		}
+	}
+
+	if m.notifier != nil {
+		m.notifier.SetRecipient(email)
+	}
+	m.status.NotificationEmail = email
+	return nil
+}
+
+func (m *Monitor) GetNotificationEmail() string {
+	m.status.mu.RLock()
+	defer m.status.mu.RUnlock()
+	return m.status.NotificationEmail
 }
 
 func (m *Monitor) GetStatus() MonitorStatus {
@@ -128,6 +173,7 @@ func (m *Monitor) GetStatus() MonitorStatus {
 	limit := m.status.DailyEmailLimit
 	lastReadDate := m.status.LastReadDate
 	lastReadID := m.status.LastReadID
+	notifEmail := m.status.NotificationEmail
 
 	if m.store != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -139,26 +185,88 @@ func (m *Monitor) GetStatus() MonitorStatus {
 			lastReadDate = st.LastReadDate
 			lastReadID = st.LastReadID
 		}
+		if em, err := m.store.GetNotificationEmail(ctx); err == nil && em != "" {
+			notifEmail = em
+		}
 		cancel()
 	}
 
 	return MonitorStatus{
-		LastCheckTime:    m.status.LastCheckTime,
-		LastStatus:       m.status.LastStatus,
-		LastError:        m.status.LastError,
-		TotalItems:       m.status.TotalItems,
-		UnreadCount:      m.status.UnreadCount,
-		LatestEntry:      latestCopy,
-		LatestUnread:     latestUnreadCopy,
-		LatestNoticeDate: m.status.LatestNoticeDate,
-		LastReadDate:     lastReadDate,
-		LastReadID:       lastReadID,
-		EmailsSentToday:  emailsToday,
-		DailyEmailLimit:  limit,
-		Items:            itemsCopy,
-		CheckIntervalHrs: m.status.CheckIntervalHrs,
-		TargetURL:        m.status.TargetURL,
+		LastCheckTime:     m.status.LastCheckTime,
+		LastStatus:        m.status.LastStatus,
+		LastError:         m.status.LastError,
+		TotalItems:        m.status.TotalItems,
+		UnreadCount:       m.status.UnreadCount,
+		LatestEntry:       latestCopy,
+		LatestUnread:      latestUnreadCopy,
+		LatestNoticeDate:  m.status.LatestNoticeDate,
+		LastReadDate:      lastReadDate,
+		LastReadID:        lastReadID,
+		NotificationEmail: notifEmail,
+		EmailsSentToday:   emailsToday,
+		DailyEmailLimit:   limit,
+		Items:             itemsCopy,
+		CheckIntervalHrs:  m.status.CheckIntervalHrs,
+		TargetURL:         m.status.TargetURL,
 	}
+}
+
+// SendTestEmail dispara o aviso dos itens não lidos (ou do mais recente se tudo lido) e atualiza o contador diário
+func (m *Monitor) SendTestEmail(recipient string) (int, error) {
+	if m.notifier == nil {
+		return 0, fmt.Errorf("serviço de email não disponível")
+	}
+
+	m.status.mu.Lock()
+	defer m.status.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	if recipient == "" {
+		recipient = m.status.NotificationEmail
+	}
+	if recipient == "" {
+		return 0, fmt.Errorf("nenhum endereço de email configurado")
+	}
+
+	// Determine items to send: all unread items, or the latest item if 0 unread
+	var itemsToSend []ProcessEntry
+	for _, it := range m.status.Items {
+		if it.IsUnread {
+			itemsToSend = append(itemsToSend, it)
+		}
+	}
+	if len(itemsToSend) == 0 && len(m.status.Items) > 0 {
+		itemsToSend = append(itemsToSend, m.status.Items[0])
+	}
+	if len(itemsToSend) == 0 {
+		return 0, fmt.Errorf("nenhum comunicado disponível para envio")
+	}
+
+	sentCount := 0
+	for _, it := range itemsToSend {
+		canSend, countToday, err := m.store.CanSendEmail(ctx)
+		if err != nil {
+			return sentCount, fmt.Errorf("erro verificando cota: %w", err)
+		}
+		if !canSend {
+			return sentCount, fmt.Errorf("limite diário de 100 emails atingido (%d/100)", countToday)
+		}
+
+		err = m.notifier.SendNoticeAlertTo(recipient, it.Date, it.Title, it.Link, countToday+1, 100, true)
+		if err != nil {
+			return sentCount, fmt.Errorf("falha ao enviar email: %w", err)
+		}
+
+		newCount, err := m.store.IncrementEmailCount(ctx)
+		if err == nil {
+			m.status.EmailsSentToday = newCount
+		}
+		sentCount++
+	}
+
+	return sentCount, nil
 }
 
 func (m *Monitor) MarkAllAsRead(username string) error {
@@ -233,7 +341,6 @@ func (m *Monitor) MarkItemAsRead(id, username string) error {
 	return nil
 }
 
-// MarkItemAsUnread marca um item como não lido (ou seja, o último lido passa a ser o item imediatamente abaixo)
 func (m *Monitor) MarkItemAsUnread(id, username string) error {
 	m.status.mu.Lock()
 	defer m.status.mu.Unlock()
@@ -366,6 +473,12 @@ func (m *Monitor) Check() error {
 			lastReadID = st.LastReadID
 			m.status.LastReadID = st.LastReadID
 			m.status.LastReadDate = st.LastReadDate
+		}
+		if em, err := m.store.GetNotificationEmail(ctx); err == nil && em != "" {
+			m.status.NotificationEmail = em
+			if m.notifier != nil {
+				m.notifier.SetRecipient(em)
+			}
 		}
 		cancel()
 	}

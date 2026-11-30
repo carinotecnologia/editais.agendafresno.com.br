@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/smtp"
 	"strings"
+	"sync"
 )
 
 type EmailConfig struct {
@@ -19,26 +20,62 @@ type EmailConfig struct {
 
 type Notifier struct {
 	cfg EmailConfig
+	mu  sync.RWMutex
 }
 
 func NewNotifier(cfg EmailConfig) *Notifier {
 	return &Notifier{cfg: cfg}
 }
 
+func (n *Notifier) SetRecipient(to string) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.cfg.To = to
+}
+
+func (n *Notifier) GetRecipient() string {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return n.cfg.To
+}
+
 func (n *Notifier) IsConfigured() bool {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
 	return n.cfg.SMTPHost != "" && n.cfg.SMTPUser != "" && n.cfg.SMTPPass != "" && n.cfg.From != "" && n.cfg.To != ""
 }
 
 func (n *Notifier) SendNoticeAlert(date, title, link string, emailCountToday, limit int) error {
-	if !n.IsConfigured() {
-		log.Printf("[NOTIFIER] Email não configurado (host/user/pass vazio). Notificação ignorada.")
-		return nil
+	return n.SendNoticeAlertTo(n.GetRecipient(), date, title, link, emailCountToday, limit, false)
+}
+
+func (n *Notifier) SendNoticeAlertTo(recipient, date, title, link string, emailCountToday, limit int, isTest bool) error {
+	n.mu.RLock()
+	cfg := n.cfg
+	n.mu.RUnlock()
+
+	if recipient == "" {
+		recipient = cfg.To
 	}
 
-	subject := fmt.Sprintf("📢 [Edital Exército 5ª RM] Nova Atualização (%s)", date)
-	
-	body := fmt.Sprintf(`Novo comunicado publicado no Processo Seletivo do Exército (5ª RM):
+	if cfg.SMTPHost == "" || cfg.SMTPUser == "" || cfg.SMTPPass == "" || cfg.From == "" || recipient == "" {
+		log.Printf("[NOTIFIER] Email não configurado completamente. Destinatário: '%s'", recipient)
+		return fmt.Errorf("configuração SMTP incompleta ou destinatário não informado")
+	}
 
+	prefix := "📢 [Edital Exército 5ª RM]"
+	if isTest {
+		prefix = "🧪 [TESTE • Edital Exército 5ª RM]"
+	}
+	subject := fmt.Sprintf("%s Nova Atualização (%s)", prefix, date)
+	
+	testNotice := ""
+	if isTest {
+		testNotice = "\n🚨 NOTA: Este é um DISPARO DE TESTE solicitado pelo administrador.\n"
+	}
+
+	body := fmt.Sprintf(`Novo comunicado no Processo Seletivo do Exército (5ª RM):
+%s
 📅 Data da Publicação: %s
 📄 Título: %s
 🔗 Link Oficial: %s
@@ -46,14 +83,15 @@ func (n *Notifier) SendNoticeAlert(date, title, link string, emailCountToday, li
 -----------------------------------------------------------
 Painel de Acompanhamento: https://editais.agendafresno.com.br
 Contador Diário de Envios: %d/%d (OCI Email Delivery Free Tier)
+Destinatário: %s
 -----------------------------------------------------------
 Notificação gerada automaticamente pelo Monitor de Editais.
-`, date, title, link, emailCountToday, limit)
+`, testNotice, date, title, link, emailCountToday, limit, recipient)
 
 	// Build MIME message
 	headers := make(map[string]string)
-	headers["From"] = fmt.Sprintf("Monitor de Editais <%s>", n.cfg.From)
-	headers["To"] = n.cfg.To
+	headers["From"] = fmt.Sprintf("Monitor de Editais <%s>", cfg.From)
+	headers["To"] = recipient
 	headers["Subject"] = subject
 	headers["MIME-Version"] = "1.0"
 	headers["Content-Type"] = "text/plain; charset=UTF-8"
@@ -64,10 +102,9 @@ Notificação gerada automaticamente pelo Monitor de Editais.
 	}
 	msg.WriteString("\r\n" + body)
 
-	addr := fmt.Sprintf("%s:%s", n.cfg.SMTPHost, n.cfg.SMTPPort)
-	auth := smtp.PlainAuth("", n.cfg.SMTPUser, n.cfg.SMTPPass, n.cfg.SMTPHost)
+	addr := fmt.Sprintf("%s:%s", cfg.SMTPHost, cfg.SMTPPort)
+	auth := smtp.PlainAuth("", cfg.SMTPUser, cfg.SMTPPass, cfg.SMTPHost)
 
-	// OCI Email Delivery uses STARTTLS on port 587 or 25
 	c, err := smtp.Dial(addr)
 	if err != nil {
 		return fmt.Errorf("falha ao conectar smtp (%s): %w", addr, err)
@@ -75,7 +112,7 @@ Notificação gerada automaticamente pelo Monitor de Editais.
 	defer c.Close()
 
 	tlsConfig := &tls.Config{
-		ServerName: n.cfg.SMTPHost,
+		ServerName: cfg.SMTPHost,
 	}
 
 	if ok, _ := c.Extension("STARTTLS"); ok {
@@ -88,11 +125,11 @@ Notificação gerada automaticamente pelo Monitor de Editais.
 		return fmt.Errorf("falha na autenticacao smtp: %w", err)
 	}
 
-	if err = c.Mail(n.cfg.From); err != nil {
+	if err = c.Mail(cfg.From); err != nil {
 		return fmt.Errorf("falha no sender: %w", err)
 	}
 
-	if err = c.Rcpt(n.cfg.To); err != nil {
+	if err = c.Rcpt(recipient); err != nil {
 		return fmt.Errorf("falha no destinatario: %w", err)
 	}
 
@@ -116,6 +153,6 @@ Notificação gerada automaticamente pelo Monitor de Editais.
 		log.Printf("[NOTIFIER] Aviso ao encerrar conexao SMTP: %v", err)
 	}
 
-	log.Printf("[NOTIFIER] Email enviado com sucesso para %s! (Total hoje: %d/%d)", n.cfg.To, emailCountToday, limit)
+	log.Printf("[NOTIFIER] Email enviado com sucesso para %s! (Total hoje: %d/%d, Teste: %v)", recipient, emailCountToday, limit, isTest)
 	return nil
 }

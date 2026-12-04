@@ -41,7 +41,7 @@ ROLE_ARN=$(aws iam get-role --profile "$AWS_PROFILE" --role-name "$ROLE_NAME" --
 echo "ROLE_ARN=${ROLE_ARN}"
 
 ENV_JSON=$(cat <<JSON
-{"Variables":{"SYNC_TOKEN":"${SYNC_TOKEN}","SYNC_URL":"https://editais.agendafresno.com.br/api/v1/sync","SYNC_SOURCE":"AWS Lambda sa-east-1 (São Paulo)"}}
+{"Variables":{"SYNC_TOKEN":"${SYNC_TOKEN}","SYNC_URL":"https://editais.agendafresno.com.br/api/v1/sync","SYNC_SOURCE":"AWS Lambda sa-east-1 (Sao Paulo)"}}
 JSON
 )
 

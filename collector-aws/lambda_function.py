@@ -51,7 +51,7 @@ def lambda_handler(event, context):
     target_url = os.environ.get("TARGET_URL", DEFAULT_TARGET_URL)
     sync_url = os.environ.get("SYNC_URL", DEFAULT_SYNC_URL)
     sync_token = os.environ.get("SYNC_TOKEN", "")
-    source = os.environ.get("SYNC_SOURCE", "AWS Lambda sa-east-1 (São Paulo)")
+    source = os.environ.get("SYNC_SOURCE", "AWS Lambda sa-east-1 (Sao Paulo)")
 
     if not sync_token:
         raise RuntimeError("SYNC_TOKEN não configurado nas variáveis de ambiente da Lambda")

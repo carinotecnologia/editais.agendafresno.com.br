@@ -293,3 +293,53 @@ func (s *Store) SetNotificationEmail(ctx context.Context, email, username string
 	_, err := s.state.UpdateOne(ctx, filter, update, opts)
 	return err
 }
+
+// CountNotices retorna quantos avisos já existem salvos na collection
+func (s *Store) CountNotices(ctx context.Context) (int64, error) {
+	if s == nil || s.collection == nil {
+		return 0, nil
+	}
+	return s.collection.CountDocuments(ctx, bson.M{})
+}
+
+// PageSnapshot guarda o último HTML sincronizado com sucesso no banco
+type PageSnapshot struct {
+	ID        string    `bson:"_id"` // "latest_snapshot"
+	HTML      string    `bson:"html"`
+	Source    string    `bson:"source"`
+	UpdatedAt time.Time `bson:"updated_at"`
+}
+
+// SaveSnapshot persiste o último HTML válido coletado do portal
+func (s *Store) SaveSnapshot(ctx context.Context, htmlContent, source string) error {
+	if s == nil || s.state == nil || htmlContent == "" {
+		return nil
+	}
+	filter := bson.M{"_id": "latest_snapshot"}
+	update := bson.M{
+		"$set": bson.M{
+			"html":       htmlContent,
+			"source":     source,
+			"updated_at": time.Now(),
+		},
+	}
+	opts := options.Update().SetUpsert(true)
+	_, err := s.state.UpdateOne(ctx, filter, update, opts)
+	return err
+}
+
+// GetSnapshot recupera o último HTML válido salvo no banco
+func (s *Store) GetSnapshot(ctx context.Context) (*PageSnapshot, error) {
+	if s == nil || s.state == nil {
+		return nil, nil
+	}
+	var snap PageSnapshot
+	err := s.state.FindOne(ctx, bson.M{"_id": "latest_snapshot"}).Decode(&snap)
+	if err != nil {
+		if err == mongo.ErrNoDocuments {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &snap, nil
+}

@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"html/template"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -21,9 +22,10 @@ const (
 )
 
 type Server struct {
-	mon  *monitor.Monitor
-	auth *auth.Service
-	tmpl *template.Template
+	mon       *monitor.Monitor
+	auth      *auth.Service
+	tmpl      *template.Template
+	syncToken string
 }
 
 func main() {
@@ -105,9 +107,10 @@ func main() {
 	}
 
 	s := &Server{
-		mon:  mon,
-		auth: authSvc,
-		tmpl: tmpl,
+		mon:       mon,
+		auth:      authSvc,
+		tmpl:      tmpl,
+		syncToken: os.Getenv("SYNC_TOKEN"),
 	}
 
 	mux := http.NewServeMux()
@@ -125,6 +128,7 @@ func main() {
 	mux.HandleFunc("/api/v1/mark-as-unread", s.handleMarkAsUnread)
 	mux.HandleFunc("/api/v1/settings/email", s.handleNotificationEmail)
 	mux.HandleFunc("/api/v1/test-email", s.handleTestEmail)
+	mux.HandleFunc("/api/v1/sync", s.handleSync)
 	mux.HandleFunc("/api/v1/status", s.handleStatusAPI)
 	mux.HandleFunc("/api/v1/check-now", s.handleCheckNow)
 	mux.HandleFunc("/healthz", s.handleHealthz)
@@ -372,6 +376,58 @@ func (s *Server) handleStatusAPI(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	json.NewEncoder(w).Encode(status)
+}
+
+func (s *Server) handleSync(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Metodo nao permitido", http.StatusMethodNotAllowed)
+		return
+	}
+
+	// Autoriza via X-Sync-Token (coletor OCI sa-saopaulo-1) ou sessão admin
+	authorized := false
+	if s.syncToken != "" && r.Header.Get("X-Sync-Token") == s.syncToken {
+		authorized = true
+	} else if _, ok := s.auth.CheckRequestAuth(r); ok {
+		authorized = true
+	}
+
+	if !authorized {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		json.NewEncoder(w).Encode(map[string]string{"error": "Token de sincronizacao invalido"})
+		return
+	}
+
+	body, err := io.ReadAll(io.LimitReader(r.Body, 5<<20))
+	if err != nil || len(body) == 0 {
+		http.Error(w, "Corpo HTML vazio ou invalido", http.StatusBadRequest)
+		return
+	}
+
+	source := r.Header.Get("X-Sync-Source")
+	if source == "" {
+		source = "coletor Brasil (sa-saopaulo-1)"
+	}
+
+	total, newCount, err := s.mon.SyncHTML(string(body), source)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		return
+	}
+
+	status := s.mon.GetStatus()
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"success":            true,
+		"total_items":        total,
+		"new_items_detected": newCount,
+		"latest_notice_date": status.LatestNoticeDate,
+		"unread_count":       status.UnreadCount,
+		"emails_sent_today":  status.EmailsSentToday,
+	})
 }
 
 func (s *Server) handleCheckNow(w http.ResponseWriter, r *http.Request) {

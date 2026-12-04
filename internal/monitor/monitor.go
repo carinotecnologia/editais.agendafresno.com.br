@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	stdhtml "html"
 	"io"
 	"log"
 	"net/http"
@@ -61,6 +62,7 @@ type Monitor struct {
 
 func NewMonitor(targetURL string, interval time.Duration, store *db.Store, notif *notifier.Notifier) *Monitor {
 	tr := &http.Transport{
+		Proxy:           http.ProxyFromEnvironment,
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 	}
 	client := &http.Client{
@@ -407,6 +409,34 @@ func (m *Monitor) MarkItemAsUnread(id, username string) error {
 	return nil
 }
 
+// SyncHTML recebe o HTML coletado por um coletor externo (ex: OCI sa-saopaulo-1) e atualiza o monitor
+func (m *Monitor) SyncHTML(htmlContent, source string) (int, int, error) {
+	m.status.mu.Lock()
+	defer m.status.mu.Unlock()
+
+	if strings.Contains(htmlContent, "Requisição Rejeitada") || !strings.Contains(htmlContent, "ACOMPANHAMENTO DO PROCESSO SELETIVO") {
+		return 0, 0, fmt.Errorf("HTML inválido ou bloqueado pelo WAF")
+	}
+
+	if source == "" {
+		source = "coletor sa-saopaulo-1"
+	}
+
+	m.status.LastCheckTime = time.Now()
+	m.status.LastStatus = fmt.Sprintf("Sucesso: Sincronizado via %s", source)
+	m.status.LastError = ""
+
+	if m.store != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if err := m.store.SaveSnapshot(ctx, htmlContent, source); err != nil {
+			log.Printf("[MONITOR] Aviso ao salvar snapshot no MongoDB: %v", err)
+		}
+		cancel()
+	}
+
+	return m.applyHTML(htmlContent, true)
+}
+
 func (m *Monitor) Check() error {
 	m.status.mu.Lock()
 	defer m.status.mu.Unlock()
@@ -438,35 +468,64 @@ func (m *Monitor) Check() error {
 		}
 	}
 
-	if htmlContent == "" {
-		fallbackPath := os.Getenv("FALLBACK_HTML_PATH")
-		if fallbackPath == "" {
-			fallbackPath = "/app/data/sample.html"
-		}
-		if data, fErr := os.ReadFile(fallbackPath); fErr == nil {
-			htmlContent = string(data)
-			m.status.LastStatus = "Ativo (Sincronizado via cache local / WAF protegido)"
-		} else if len(m.status.Items) > 0 {
-			m.status.LastStatus = "Ativo (Dados preservados da checagem anterior)"
-			return nil
-		} else {
-			m.status.LastStatus = "Erro: Acesso bloqueado pelo portal do Exército"
-			m.status.LastError = "Bloqueio temporário de requisições pelo portal de origem."
-			return fmt.Errorf("acesso bloqueado")
-		}
-	} else {
+	if htmlContent != "" {
 		m.status.LastStatus = "Sucesso: Sincronização direta com o portal do Exército"
 		m.status.LastError = ""
+		if m.store != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = m.store.SaveSnapshot(ctx, htmlContent, "acesso direto")
+			cancel()
+		}
+		_, _, applyErr := m.applyHTML(htmlContent, true)
+		return applyErr
 	}
 
+	// Acesso direto bloqueado pelo WAF (ex: IP fora do Brasil).
+	// Se já temos dados carregados em memória (ex: via coletor sa-saopaulo-1), mantemos sem sobrescrever!
+	if len(m.status.Items) > 0 {
+		return nil
+	}
+
+	// Na inicialização, tenta restaurar o último snapshot válido salvo no MongoDB
+	if m.store != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		snap, sErr := m.store.GetSnapshot(ctx)
+		cancel()
+		if sErr == nil && snap != nil && snap.HTML != "" {
+			m.status.LastStatus = fmt.Sprintf("Ativo (Sincronizado via %s)", snap.Source)
+			m.status.LastError = ""
+			m.status.LastCheckTime = snap.UpdatedAt
+			_, _, applyErr := m.applyHTML(snap.HTML, false)
+			return applyErr
+		}
+	}
+
+	// Último recurso apenas se ainda não houver nenhum snapshot no MongoDB
+	fallbackPath := os.Getenv("FALLBACK_HTML_PATH")
+	if fallbackPath == "" {
+		fallbackPath = "/app/data/sample.html"
+	}
+	if data, fErr := os.ReadFile(fallbackPath); fErr == nil {
+		m.status.LastStatus = "Aguardando sincronização do coletor Brasil (sa-saopaulo-1)"
+		m.status.LastError = "Acesso direto bloqueado pelo WAF em us-ashburn-1"
+		_, _, applyErr := m.applyHTML(string(data), false)
+		return applyErr
+	}
+
+	m.status.LastStatus = "Erro: Acesso bloqueado pelo portal do Exército"
+	m.status.LastError = "Acesso direto bloqueado pelo WAF; aguardando coletor Brasil."
+	return fmt.Errorf("acesso bloqueado")
+}
+
+func (m *Monitor) applyHTML(htmlContent string, notify bool) (int, int, error) {
 	entries := ParseAcompanhamento(htmlContent)
 	if len(entries) == 0 {
 		if len(m.status.Items) > 0 {
-			return nil
+			return len(m.status.Items), 0, nil
 		}
 		m.status.LastStatus = "Alerta: Nenhum item extraído da página"
 		m.status.LastError = "Estrutura do portal pode ter mudado"
-		return fmt.Errorf("nenhum item extraído")
+		return 0, 0, fmt.Errorf("nenhum item extraído")
 	}
 
 	entries[0].IsLatest = true
@@ -514,20 +573,25 @@ func (m *Monitor) Check() error {
 	m.status.UnreadCount = unreadCount
 	m.status.LatestUnread = latestUnread
 
-	m.handleNotifications(entries)
+	newCount := 0
+	if notify {
+		newCount = m.handleNotifications(entries)
+	}
 
-	return nil
+	return len(entries), newCount, nil
 }
 
-func (m *Monitor) handleNotifications(entries []ProcessEntry) {
+func (m *Monitor) handleNotifications(entries []ProcessEntry) int {
 	if m.store == nil || m.notifier == nil {
-		return
+		return 0
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	if m.isInit {
+	// Apenas faz seed silencioso se a collection no MongoDB estiver vazia (primeira execução absoluta)
+	existingCount, err := m.store.CountNotices(ctx)
+	if err == nil && existingCount == 0 {
 		m.isInit = false
 		var dbItems []db.MonitoredNotice
 		for _, e := range entries {
@@ -543,8 +607,9 @@ func (m *Monitor) handleNotifications(entries []ProcessEntry) {
 		if err := m.store.SeedExistingNotices(ctx, dbItems); err != nil {
 			log.Printf("[MONITOR] Erro ao popular banco com itens existentes: %v", err)
 		}
-		return
+		return 0
 	}
+	m.isInit = false
 
 	// Coleta todas as novas atualizações para agrupá-las em um único e-mail
 	var newNotices []ProcessEntry
@@ -577,12 +642,12 @@ func (m *Monitor) handleNotifications(entries []ProcessEntry) {
 		canSend, countToday, err := m.store.CanSendEmail(ctx)
 		if err != nil {
 			log.Printf("[MONITOR] Erro checando limite diário de email: %v", err)
-			return
+			return len(newNotices)
 		}
 
 		if !canSend {
 			log.Printf("[MONITOR] ⚠️ Limite diário de emails atingido (%d/100)! Notificação agrupada retida.", countToday)
-			return
+			return len(newNotices)
 		}
 
 		var batch []notifier.NoticeItem
@@ -606,6 +671,8 @@ func (m *Monitor) handleNotifications(entries []ProcessEntry) {
 			}
 		}
 	}
+
+	return len(newNotices)
 }
 
 func sanitizeKey(s string) string {
@@ -620,12 +687,12 @@ func ParseAcompanhamento(html string) []ProcessEntry {
 	}
 
 	section := html[bodyStart:]
-	if len(section) > 80000 {
-		section = section[:80000]
+	if len(section) > 120000 {
+		section = section[:120000]
 	}
 
 	pRegex := regexp.MustCompile(`(?is)<p[^>]*>(.*?)</p>`)
-	dateRegex := regexp.MustCompile(`(\d{2}/\d{2}/\d{4})`)
+	dateRegex := regexp.MustCompile(`\b(\d{2}/\d{2}/\d{4})\b`)
 	hrefRegex := regexp.MustCompile(`(?i)href=["']([^"']+)["']`)
 	tagRegex := regexp.MustCompile(`<[^>]+>`)
 	spaceRegex := regexp.MustCompile(`\s+`)
@@ -635,25 +702,40 @@ func ParseAcompanhamento(html string) []ProcessEntry {
 
 	for _, m := range matches {
 		rawParagraph := m[1]
-		dateMatch := dateRegex.FindString(rawParagraph)
+
+		// Remove tags HTML sem inserir espaço para não quebrar datas divididas por <span> (ex: 04<span>/12/2026</span>)
+		plainText := tagRegex.ReplaceAllString(rawParagraph, "")
+		plainText = stdhtml.UnescapeString(plainText)
+		plainText = strings.ReplaceAll(plainText, "\u00a0", " ")
+		plainText = spaceRegex.ReplaceAllString(plainText, " ")
+		plainText = strings.TrimSpace(plainText)
+
+		dateMatch := dateRegex.FindString(plainText)
 		if dateMatch == "" {
 			continue
 		}
 
-		cleanText := tagRegex.ReplaceAllString(rawParagraph, " ")
-		cleanText = spaceRegex.ReplaceAllString(cleanText, " ")
-		cleanText = strings.TrimSpace(cleanText)
-
-		title := strings.Replace(cleanText, dateMatch, "", 1)
-		title = strings.TrimPrefix(title, ":")
+		title := strings.Replace(plainText, dateMatch, "", 1)
+		title = strings.TrimSpace(title)
+		title = strings.TrimLeft(title, ": -–")
 		title = strings.TrimSpace(title)
 
 		link := ""
-		hrefMatch := hrefRegex.FindStringSubmatch(rawParagraph)
-		if len(hrefMatch) > 1 {
-			link = hrefMatch[1]
-			if strings.HasPrefix(link, "/") {
-				link = "https://5rm.eb.mil.br" + link
+		hrefMatches := hrefRegex.FindAllStringSubmatch(rawParagraph, -1)
+		for _, hm := range hrefMatches {
+			if len(hm) > 1 && hm[1] != "" {
+				candidate := hm[1]
+				if strings.HasPrefix(candidate, "/") {
+					candidate = "https://5rm.eb.mil.br" + candidate
+				}
+				// Prioriza o primeiro link de PDF/documento
+				if link == "" {
+					link = candidate
+				}
+				if strings.HasSuffix(strings.ToLower(candidate), ".pdf") {
+					link = candidate
+					break
+				}
 			}
 		}
 
